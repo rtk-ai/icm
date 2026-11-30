@@ -437,6 +437,12 @@ pub struct HttpConfig {
     pub aml: bool,
     /// Where the leaderboard databases go. Empty: `<data dir>/aml`.
     pub aml_dir: String,
+    /// Most `user_id` databases `aml_dir` may hold; an `/aml/add` for a
+    /// new user past it gets 403, so a token holder cannot fill the disk.
+    pub aml_max_users: usize,
+    /// Largest `/aml/add` body, in MiB: a whole conversation goes in one
+    /// request, more than axum's 2 MB default.
+    pub aml_max_body_mb: usize,
     pub tls: TlsConfig,
 }
 
@@ -450,6 +456,8 @@ impl Default for HttpConfig {
             max_concurrent: 32,
             aml: false,
             aml_dir: String::new(),
+            aml_max_users: 10_000,
+            aml_max_body_mb: 16,
             tls: TlsConfig::default(),
         }
     }

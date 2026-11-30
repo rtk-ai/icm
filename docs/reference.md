@@ -239,13 +239,15 @@ One token gives full read and write access to the store, `/mcp` included: serve 
 [http]
 aml = true
 aml_dir = "/srv/icm-aml"     # one database per user_id (default: <data dir>/aml)
+aml_max_users = 10000        # most user databases; a new user past it gets 403
+aml_max_body_mb = 16         # largest /aml/add body (a whole conversation in one request)
 request_timeout_secs = 1800  # the platform allows up to 30 minutes per request
 ```
 
 - `POST /aml/add` `{request_id, messages: [{role, timestamp, content}], user_id, session_id}`: each message becomes one memory `[YYYY-MM-DD HH:MM] role: content`, dated by its timestamp (Unix milliseconds). Answers `{success, request_id, user_id, session_id}` once stored and searchable.
 - `POST /aml/search` `{query, options?, user_id, top_k}`: hybrid recall of that user's memories; multiple-choice `options` are ranked as extra queries and fused with the question. Answers `{data: [{id, content, score, created_at}]}`, at most `top_k` (100 max).
 
-`user_id` is the only isolation key: each one gets its own SQLite database in `aml_dir` (named by a hash of the id), so the server's own store is never read or written by these routes. They sit behind the same token, timeouts and limits as the rest of the API.
+`user_id` is the only isolation key: each one gets its own SQLite database in `aml_dir` (named by a hash of the id), so the server's own store is never read or written by these routes. They sit behind the same token, timeouts and limits as the rest of the API. A `user_id` is at most 256 bytes with no control characters; once `aml_dir` holds `aml_max_users` databases (earlier runs included), an `/aml/add` for a new user answers 403 until you raise the limit or clear the directory. `/aml/add` takes bodies up to `aml_max_body_mb` (axum's 2 MB default is too small for one long conversation); each request in flight may buffer that much, so keep `aml_max_body_mb` x `max_concurrent` within the server's memory. Every error on `/aml/*` is JSON, `{"success": false, "error": "..."}`; an internal error is logged on the server's stderr and answered as `internal error`.
 
 `/recall` takes `"read_only": true` to record no access and apply no decay (what the prompt hook sends: a recall nobody asked for must not count as a use).
 

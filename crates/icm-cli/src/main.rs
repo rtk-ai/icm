@@ -3084,10 +3084,17 @@ fn main() -> Result<()> {
                             cfg.http.header_timeout_secs.max(1),
                         ),
                         max_concurrent: cfg.http.max_concurrent,
-                        aml_dir: cfg.http.aml.then(|| match cfg.http.aml_dir.trim() {
-                            "" => directories::ProjectDirs::from("dev", "icm", "icm")
-                                .map_or_else(|| PathBuf::from("aml"), |d| d.data_dir().join("aml")),
-                            dir => PathBuf::from(dir),
+                        aml: cfg.http.aml.then(|| crate::aml::AmlOptions {
+                            dir: match cfg.http.aml_dir.trim() {
+                                "" => directories::ProjectDirs::from("dev", "icm", "icm")
+                                    .map_or_else(
+                                        || PathBuf::from("aml"),
+                                        |d| d.data_dir().join("aml"),
+                                    ),
+                                dir => PathBuf::from(dir),
+                            },
+                            max_users: cfg.http.aml_max_users.max(1),
+                            max_body_bytes: cfg.http.aml_max_body_mb.max(1).saturating_mul(1 << 20),
                         }),
                     },
                 );

@@ -1804,6 +1804,29 @@ mod pipeline_tests {
         assert_eq!(ids, vec![exact.as_str()]);
     }
 
+    /// Many Korean substring matches do not push the ranked hit out of
+    /// the limit: fusion interleaves the two lists.
+    #[test]
+    fn korean_substring_matches_do_not_crowd_out_ranked_hits() {
+        let s = store();
+        let ranked = add(&s, "notes", "budget plan for 2023", None);
+        for i in 0..30 {
+            add(
+                &s,
+                "ko-fixture",
+                &format!("사건은 {i}번째 기록입니다"),
+                None,
+            );
+        }
+
+        let mut req = request("사건 2023");
+        req.limit = 5;
+        let out = run(&s, None, &req).unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.memory.id.as_str()).collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert!(ids[..2].contains(&ranked.as_str()), "{ids:?}");
+    }
+
     /// A whole-word match never goes through the fallback.
     #[test]
     fn substring_fallback_is_not_used_when_the_index_matches() {

@@ -61,6 +61,36 @@ fn test_concept_crud() {
     assert!(store.get_concept(&c_id).unwrap().is_none());
 }
 
+/// `rank_concepts` ORs query words: a stop word shared with an unrelated
+/// definition ("the") must not pull that concept in.
+#[test]
+fn test_rank_concepts_ignores_stop_words() {
+    let store = test_store();
+    let m_id = store.create_memoir(make_memoir("ops")).unwrap();
+    store
+        .add_concept(make_concept(
+            &m_id,
+            "checkout-api",
+            "Payment checkout service",
+        ))
+        .unwrap();
+    store
+        .add_concept(make_concept(
+            &m_id,
+            "redis",
+            "The session cache is the hot path",
+        ))
+        .unwrap();
+
+    let hits = store
+        .rank_concepts("what is the checkout flow", 10)
+        .unwrap();
+    let names: Vec<&str> = hits.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["checkout-api"]);
+
+    assert!(store.rank_concepts("what is the", 10).unwrap().is_empty());
+}
+
 #[test]
 fn test_concept_unique_within_memoir() {
     let store = test_store();

@@ -202,7 +202,8 @@ pub struct ConceptLink {
     pub weight: f32,
     pub created_at: DateTime<Utc>,
     /// Where the link came from: `user`, `session:<id>`, `memory:<id>`,
-    /// a ticket, a PR... Free-form, shown by inspect/export.
+    /// a ticket, a PR... Free-form, shown by inspect and export (export
+    /// lists active links only; `inspect --history` shows the rest).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Set when the link stopped being true. Invalidated links are kept as

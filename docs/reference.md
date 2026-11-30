@@ -289,7 +289,8 @@ icm memoir search -m "system-architecture" "service" --label "domain:auth"
 icm memoir inspect -m "system-architecture" "auth-service" -D 2
 
 # Links carry provenance and a history: an invalidated link is kept with its
-# end date but ignored by traversal, neighbors and stats
+# end date but ignored by traversal, neighbors, stats and export. Linking the
+# same edge again adds a new active link; the old one stays in the history
 icm memoir link -m "system-architecture" --from "api-gateway" --to "redis" -r depends-on -s "pr:42"
 icm memoir unlink -m "system-architecture" --from "api-gateway" --to "redis" -r depends-on
 icm memoir inspect -m "system-architecture" "api-gateway" --history

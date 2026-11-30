@@ -60,6 +60,9 @@ fn row_to_link(row: &rusqlite::Row) -> rusqlite::Result<ConceptLink> {
     })
 }
 
+/// Most recent rows returned by `get_link_history` (still oldest first).
+const LINK_HISTORY_LIMIT: usize = 1000;
+
 const LINK_COLS: &str =
     "id, source_id, target_id, relation, weight, created_at, source, invalidated_at";
 
@@ -404,30 +407,9 @@ impl MemoirStore for SqliteStore {
                 link.source_id, link.target_id
             )));
         }
-        // Re-asserting an invalidated edge revives it rather than tripping
-        // the UNIQUE(source_id, target_id, relation) constraint.
-        let revived: Option<String> = self
-            .conn
-            .query_row(
-                "UPDATE concept_links SET invalidated_at = NULL, weight = ?4,
-                 source = COALESCE(?5, source)
-                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3
-                   AND invalidated_at IS NOT NULL
-                 RETURNING id",
-                params![
-                    link.source_id,
-                    link.target_id,
-                    link.relation.to_string(),
-                    link.weight,
-                    link.source,
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if let Some(id) = revived {
-            return Ok(id);
-        }
+        // Re-asserting an invalidated edge inserts a new row: the old one
+        // stays as history. Only one ACTIVE row per (source, target,
+        // relation) is allowed (partial unique index idx_concept_links_active).
         self.conn
             .execute(
                 "INSERT INTO concept_links (id, source_id, target_id, relation, weight, created_at,
@@ -499,6 +481,19 @@ impl MemoirStore for SqliteStore {
             )
             .map_err(db_err)?;
         if changed == 0 {
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM concept_links WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Err(IcmError::InvalidInput(format!(
+                    "link {id} is already invalidated"
+                )));
+            }
             return Err(IcmError::NotFound(id.to_string()));
         }
         Ok(())
@@ -508,9 +503,12 @@ impl MemoirStore for SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {LINK_COLS} FROM concept_links
-                 WHERE source_id = ?1 OR target_id = ?1
-                 ORDER BY created_at"
+                "SELECT * FROM (
+                    SELECT {LINK_COLS} FROM concept_links
+                    WHERE source_id = ?1 OR target_id = ?1
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT {LINK_HISTORY_LIMIT}
+                 ) ORDER BY created_at"
             ))
             .map_err(db_err)?;
         let rows = stmt

@@ -425,9 +425,13 @@ fn invalidated_link_is_kept_as_history_but_ignored() {
     assert!(store.get_neighbors(&a, None).unwrap().is_empty());
     assert_eq!(store.memoir_stats(&mid).unwrap().total_links, 0);
     assert!(store.get_links_for_memoir(&mid).unwrap().is_empty());
-    // Invalidating twice reports NotFound.
+    // Invalidating twice says so; an unknown id is NotFound.
     assert!(matches!(
         store.invalidate_link(&link_id),
+        Err(IcmError::InvalidInput(m)) if m.contains("already invalidated")
+    ));
+    assert!(matches!(
+        store.invalidate_link("no-such-link"),
         Err(IcmError::NotFound(_))
     ));
 
@@ -440,16 +444,38 @@ fn invalidated_link_is_kept_as_history_but_ignored() {
         .add_link(ConceptLink::new(b.clone(), a.clone(), Relation::DependsOn))
         .unwrap();
 
-    // Re-asserting the edge revives the same row instead of failing on UNIQUE.
+    // Re-asserting the edge adds a new active row; the invalidated one
+    // (with its original source) stays in the history.
     store
         .invalidate_link(&store.get_links_from(&b).unwrap()[0].id)
         .unwrap();
-    let revived = store
+    let reasserted = store
         .add_link(ConceptLink::new(a.clone(), b.clone(), Relation::DependsOn).with_source("pr:57"))
         .unwrap();
-    assert_eq!(revived, link_id);
+    assert_ne!(reasserted, link_id);
     let now = store.get_links_from(&a).unwrap();
     assert_eq!(now.len(), 1);
+    assert_eq!(now[0].id, reasserted);
     assert_eq!(now[0].source.as_deref(), Some("pr:57"));
     assert!(now[0].is_active());
+
+    let hist: Vec<_> = store
+        .get_link_history(&a)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.source_id == a && l.target_id == b)
+        .collect();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].id, link_id);
+    assert_eq!(hist[0].source.as_deref(), Some("pr:42"));
+    assert!(hist[0].invalidated_at.is_some());
+    assert_eq!(hist[1].id, reasserted);
+    assert!(hist[1].is_active());
+
+    // Still only one ACTIVE row per edge.
+    assert!(
+        store
+            .add_link(ConceptLink::new(a.clone(), b.clone(), Relation::DependsOn))
+            .is_err()
+    );
 }

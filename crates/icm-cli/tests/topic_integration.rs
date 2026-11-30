@@ -118,6 +118,32 @@ fn merge_dedupe_drops_the_source_duplicate() {
 }
 
 #[test]
+fn merge_into_case_variant_of_existing_topic_dedupes_without_sql_error() {
+    // summary_hash ignores topic case, so "same fact" in `b` collides with
+    // "same fact" moved into `B`; this used to leak a raw
+    // "UNIQUE constraint failed: memories.summary_hash".
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("memories.db");
+    store(&db, "b", "same fact");
+    store(&db, "a", "same fact");
+
+    let out = run_icm(tmp.path(), &db, &["topic", "merge", "a", "B", "--apply"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--dedupe"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("UNIQUE"), "{}", stderr(&out));
+
+    let out = run_icm(
+        tmp.path(),
+        &db,
+        &["topic", "merge", "a", "B", "--dedupe", "--apply"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("UNIQUE"), "{}", stderr(&out));
+    assert_eq!(list_topic(&db, "a").len(), 0);
+    assert_eq!(list_topic(&db, "b").len(), 1);
+}
+
+#[test]
 fn rename_moves_the_topic_and_rejects_an_existing_target() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("memories.db");

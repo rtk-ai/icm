@@ -60,7 +60,7 @@ const SUBSTRING_POOL: usize = 100;
 /// hundreds of memories; counting each as "used" would hold back the decay
 /// of everything a broad query touches. 20 is the most the legacy MCP
 /// recall ever recorded.
-const ACCESS_RECORD_MAX: usize = 20;
+pub const ACCESS_RECORD_MAX: usize = 20;
 
 /// Which recall implementation serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

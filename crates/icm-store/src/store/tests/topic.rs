@@ -211,6 +211,66 @@ fn merge_same_topic_is_rejected() {
 }
 
 #[test]
+fn merge_preserves_identity_and_metadata() {
+    // A move must not rewrite anything the caller did not ask it to change:
+    // IDs, timestamps, weight, access counters, keywords, source and the
+    // existing embedding all have to survive untouched (issue #560 review).
+    let store = test_store();
+    let mut memory = make_memory("old", "preserve me");
+    let id = memory.id.clone();
+    let created_at = chrono::Utc::now() - chrono::Duration::days(30);
+    let updated_at = chrono::Utc::now() - chrono::Duration::days(2);
+    let last_accessed = chrono::Utc::now() - chrono::Duration::hours(5);
+    memory.created_at = created_at;
+    memory.updated_at = updated_at;
+    memory.last_accessed = last_accessed;
+    memory.access_count = 7;
+    memory.weight = 2.5;
+    memory.raw_excerpt = Some("verbatim excerpt".into());
+    memory.keywords = vec!["alpha".into(), "beta".into()];
+    memory.importance = icm_core::Importance::High;
+    memory.source = icm_core::MemorySource::ClaudeCode {
+        session_id: "sess-1".into(),
+        file_path: Some("src/main.rs".into()),
+    };
+    memory.related_ids = vec!["related-1".into()];
+    let embedding = vec![0.25_f32; icm_core::DEFAULT_EMBEDDING_DIMS];
+    memory.embedding = Some(embedding.clone());
+    store.store(memory).unwrap();
+
+    store.merge_topics("old", "new", false, false).unwrap();
+
+    let moved = store
+        .get(&id)
+        .unwrap()
+        .expect("memory must survive the move");
+    assert_eq!(moved.id, id);
+    assert_eq!(moved.topic, "new");
+    assert_eq!(moved.created_at, created_at);
+    assert_eq!(moved.updated_at, updated_at);
+    assert_eq!(moved.last_accessed, last_accessed);
+    assert_eq!(moved.access_count, 7);
+    assert_eq!(moved.weight, 2.5);
+    assert_eq!(moved.raw_excerpt.as_deref(), Some("verbatim excerpt"));
+    assert_eq!(moved.keywords, vec!["alpha", "beta"]);
+    assert_eq!(moved.importance, icm_core::Importance::High);
+    assert!(matches!(
+        moved.source,
+        icm_core::MemorySource::ClaudeCode {
+            session_id,
+            file_path: Some(ref path),
+        } if session_id == "sess-1" && path == "src/main.rs"
+    ));
+    assert_eq!(moved.related_ids, vec!["related-1"]);
+    assert_eq!(moved.embedding, Some(embedding));
+    assert_eq!(
+        vec_count(&store, &id),
+        1,
+        "the existing embedding row must be preserved, not re-created"
+    );
+}
+
+#[test]
 fn merge_empty_topic_is_rejected() {
     let store = test_store();
     store.store(make_memory("old", "a")).unwrap();

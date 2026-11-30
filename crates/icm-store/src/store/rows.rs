@@ -205,6 +205,38 @@ pub(crate) fn sanitize_fts_query_any(query: &str) -> String {
     quoted_fts_tokens(query).join(" OR ")
 }
 
+/// Function words dropped from a natural-language query before an OR-joined
+/// concept search (English and French, lowercase). With OR semantics a single
+/// "the" or "is" would otherwise match nearly every concept definition.
+const CONCEPT_QUERY_STOP_WORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "but", "by", "can", "could", "did", "do", "does", "for", "from", "had",
+    "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "no", "not",
+    "of", "on", "or", "our", "should", "so", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "to", "us", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "you", "your", "au", "aux", "avec", "ce",
+    "ces", "comment", "dans", "de", "des", "du", "elle", "en", "est", "et", "il", "je", "la", "le",
+    "les", "leur", "mais", "nous", "ou", "par", "pas", "pour", "pourquoi", "quand", "que", "qui",
+    "quoi", "sa", "se", "ses", "son", "sont", "sur", "un", "une", "vous",
+];
+
+/// OR-joined like [`sanitize_fts_query_any`], minus stop words and
+/// one-character tokens. For ranking memoir concepts against a question:
+/// only the content words ("checkout", "slow") should select a concept.
+/// Empty when nothing distinctive is left.
+pub(crate) fn sanitize_fts_query_content_any(query: &str) -> String {
+    quoted_fts_tokens(query)
+        .into_iter()
+        .filter(|quoted| {
+            let word = quoted
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            word.chars().count() > 1 && !CONCEPT_QUERY_STOP_WORDS.contains(&word.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 /// Whether `e` is FTS5 rejecting a malformed MATCH query (e.g. "hello AND",
 /// unbalanced parens) rather than a genuine database error. Used by
 /// `search_transcripts` to degrade to "no results" instead of surfacing a

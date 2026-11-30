@@ -288,7 +288,8 @@ impl MemoirStore for SqliteStore {
     }
 
     fn rank_concepts(&self, query: &str, limit: usize) -> IcmResult<Vec<Concept>> {
-        let any = sanitize_fts_query_any(query);
+        // Stop words dropped: with OR, "what is the" would match everything.
+        let any = sanitize_fts_query_content_any(query);
         if any.is_empty() {
             return Ok(Vec::new());
         }

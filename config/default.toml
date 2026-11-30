@@ -203,12 +203,14 @@ server_timeout_ms = 800
 #                            no model = the server picks the checkpoint
 reranker = ""
 # Endpoint override. Empty: api.typesafe.ai for Jev,
-# http://127.0.0.1:8000/v1/systemone for Laya.
+# http://127.0.0.1:8000/v1/systemone for Laya. Plain http to a remote
+# host warns: the key and the memories would travel unencrypted.
 reranker_url = ""
 # Variable holding the bearer key. Empty: TYPESAFE_API_KEY for Jev,
 # LAYA_API_KEY for Laya (optional: only if the server sets one).
 reranker_api_key_env = ""
-# Past this, or on any error, results keep their local order (warning).
+# Past this, on any error, or without Jev's key, recall answers without
+# reranking (warning).
 reranker_timeout_ms = 10000
 
 [wakeup]

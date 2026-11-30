@@ -464,7 +464,7 @@ reranker = "laya"        # a Laya server (laya-serve), http://127.0.0.1:8000 by 
 # reranker_timeout_ms = 10000
 ```
 
-The query and the candidate memories are sent to that server. If it fails or times out, `icm recall` prints a warning and keeps its own order.
+The query and the candidate memories are sent to that server. If it fails or times out, or Jev's key is not set, `icm recall` prints a warning and answers like a recall without reranking. A plain `http://` `reranker_url` to a host other than `localhost`, `127.0.0.1` or `::1` prints a warning: the key and the memories would travel unencrypted.
 
 Default model: `Qdrant/multilingual-e5-large-onnx` (1024d, 100+ languages). Configurable in your [config file](#configuration):
 

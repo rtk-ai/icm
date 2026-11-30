@@ -3564,15 +3564,20 @@ fn cmd_recall(
     let mut has_score = has_score;
     if let Some(reranker) = reranker {
         let docs: Vec<&str> = results.iter().map(|(m, _)| m.summary.as_str()).collect();
-        if let Some((order, scores)) = rerank_order(reranker, query, &docs) {
-            let mut slots: Vec<Option<(Memory, Option<f32>)>> =
-                results.drain(..).map(Some).collect();
-            results = order
-                .into_iter()
-                .filter_map(|i| slots[i].take().map(|(m, _)| (m, Some(scores[i]))))
-                .collect();
-            has_score = true;
-        }
+        // A wider pool ranks differently: a failed rerank answers with the
+        // plain recall, not the head of the pool. Nothing has been
+        // recorded yet (access is counted once, below, on what is shown).
+        let Some((order, scores)) = rerank_order(reranker, query, &docs) else {
+            return cmd_recall(
+                store, embedder, query, topic, limit, keyword, project, format, None,
+            );
+        };
+        let mut slots: Vec<Option<(Memory, Option<f32>)>> = results.drain(..).map(Some).collect();
+        results = order
+            .into_iter()
+            .filter_map(|i| slots[i].take().map(|(m, _)| (m, Some(scores[i]))))
+            .collect();
+        has_score = true;
         results.truncate(limit);
     }
 
@@ -3722,7 +3727,9 @@ type RankedHit = ((Memory, Option<f32>), icm_core::RawRelevance);
 /// The v2 recall with a reranker: a pool of three times `limit` ranked by
 /// the engine without a budget, reordered by the reranker, cut to `limit`,
 /// then to the token budget. The budget is applied last because it depends
-/// on which memories the reranker keeps.
+/// on which memories the reranker keeps. The pool is read without
+/// bookkeeping: access is recorded once, only for the memories shown (on a
+/// failed rerank, by the plain recall that answers instead).
 fn render_recall_v2_with_reranker(
     store: &Store,
     embedder: Option<&dyn icm_core::Embedder>,
@@ -3733,7 +3740,10 @@ fn render_recall_v2_with_reranker(
     let mut pool_request = *request;
     pool_request.limit = request.limit.saturating_mul(3);
     pool_request.max_tokens = None;
-    let outcome = pool_request.run_with_cost(store, embedder, &|_, _, _| 0)?;
+    if let Err(e) = store.maybe_auto_decay() {
+        tracing::warn!(error = %e, "auto-decay failed during recall");
+    }
+    let outcome = pool_request.run_read_only(store, embedder, &|_, _, _| 0)?;
     let (mut results, mut raw): (Vec<(Memory, Option<f32>)>, Vec<icm_core::RawRelevance>) = outcome
         .hits
         .into_iter()
@@ -3771,6 +3781,14 @@ fn render_recall_v2_with_reranker(
         let mut slots: Vec<Option<RankedHit>> = results.into_iter().zip(raw).map(Some).collect();
         (results, raw) = kept.into_iter().filter_map(|i| slots[i].take()).unzip();
     }
+
+    // Best effort, like the plain recall's own bookkeeping.
+    let shown: Vec<&str> = results
+        .iter()
+        .take(icm_store::ACCESS_RECORD_MAX)
+        .map(|(m, _)| m.id.as_str())
+        .collect();
+    let _ = store.batch_update_access(&shown);
 
     if results.is_empty() && matches!(format, recall_format::RecallFormat::Detail) {
         return Ok(format!("{MSG_NO_MEMORIES}\n"));

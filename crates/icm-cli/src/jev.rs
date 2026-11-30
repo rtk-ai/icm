@@ -74,8 +74,11 @@ pub struct Reranker {
 
 impl Reranker {
     /// The reranker `[recall]` selects, or `None` when `reranker` is empty.
-    /// Fails on an unknown kind and on Jev without its key: both are
-    /// configuration mistakes the user must see, not a reason to fall back.
+    /// Fails on an unknown kind, a configuration mistake the user must see.
+    /// Jev without its key is `None` with a warning on stderr: like any
+    /// other reranker failure, recall then answers without reranking.
+    /// A plain-http `reranker_url` to another host warns (on stderr) that
+    /// the key, the query and the memories would travel in clear.
     pub fn from_config(cfg: &RecallConfig) -> Result<Option<Self>> {
         let spec = cfg.reranker.trim();
         if spec.is_empty() {
@@ -109,12 +112,22 @@ impl Reranker {
         };
         let api_key = std::env::var(key_env).ok().filter(|k| !k.is_empty());
         if name == "Jev" && api_key.is_none() {
-            bail!("Set {key_env} to enable Jev reranking ([recall] reranker)");
+            eprintln!(
+                "warning: set {key_env} to enable Jev reranking ([recall] reranker); \
+                 showing results without reranking"
+            );
+            return Ok(None);
         }
         let endpoint = match cfg.reranker_url.trim() {
             "" => default_url.to_string(),
             url => url.to_string(),
         };
+        if is_cleartext_remote(&endpoint) {
+            eprintln!(
+                "warning: [recall] reranker_url is plain http to a remote host: the API key, \
+                 the query and the candidate memories are sent unencrypted; use https"
+            );
+        }
         Ok(Some(Self {
             name,
             endpoint,
@@ -143,6 +156,31 @@ impl Reranker {
         };
         scores(&body, documents.len())
     }
+}
+
+/// True for an `http://` URL whose host is not the loopback (`localhost`,
+/// `127.0.0.1`, `::1`): what is sent there, Bearer key included, crosses
+/// the network in clear.
+pub fn is_cleartext_remote(url: &str) -> bool {
+    let url = url.trim();
+    let Some(scheme) = url.get(..7) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let rest = &url[7..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
 }
 
 /// Build the batched `noul` request, preserving every candidate's full text.
@@ -316,10 +354,35 @@ mod tests {
         assert_eq!(pinned.model.as_deref(), Some("english"));
         assert_eq!(pinned.endpoint, "http://h:1/v1/systemone");
 
-        // Jev without its key is a configuration error, named.
-        let err = Reranker::from_config(&cfg("jev", "", "ICM_TEST_UNSET_KEY_VAR"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("ICM_TEST_UNSET_KEY_VAR"), "{err}");
+        // Jev without its key: no reranker (recall falls back), not an error.
+        assert_eq!(
+            Reranker::from_config(&cfg("jev", "", "ICM_TEST_UNSET_KEY_VAR")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn cleartext_remote_urls_are_flagged() {
+        for remote in [
+            "http://gpu-box:8000/v1/systemone",
+            "HTTP://example.com/v1/systemone",
+            "http://10.0.0.5/v1",
+            "http://user@evil.example/x",
+            "http://localhost.example.com:8000/",
+            "http://[2001:db8::1]:8000/",
+        ] {
+            assert!(is_cleartext_remote(remote), "{remote}");
+        }
+        for safe in [
+            "https://api.typesafe.ai/v1/systemone",
+            "http://127.0.0.1:8000/v1/systemone",
+            "http://localhost:8000/v1/systemone",
+            "http://LOCALHOST/x",
+            "http://[::1]:8000/v1/systemone",
+            "http://127.0.0.1",
+            "",
+        ] {
+            assert!(!is_cleartext_remote(safe), "{safe}");
+        }
     }
 }

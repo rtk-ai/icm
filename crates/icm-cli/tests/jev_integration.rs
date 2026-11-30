@@ -258,22 +258,111 @@ fn http_error_keeps_local_order_without_leaking_key_or_body() {
     }
 }
 
+/// Summaries of a JSON recall/list output, in order.
+fn summaries(out: &Output) -> Vec<String> {
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["summary"].to_string())
+        .collect()
+}
+
+/// `access_count` of every stored memory, by summary.
+fn access_counts(env: &Env) -> std::collections::BTreeMap<String, u64> {
+    let out = env.icm(&["list", "--all", "--format", "json"], None, None);
+    assert!(out.status.success(), "list failed: {out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["summary"].to_string(),
+                m["access_count"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// One recall records one access, for the memories shown and no others:
+/// the wider pool sent to the reranker is not "used", and a failed rerank
+/// (whose plain recall answers instead) does not count the shown twice.
 #[test]
-fn missing_jev_key_fails_explicitly() {
+fn recall_counts_access_once_for_shown_memories_only() {
+    for engine in ["v2", "legacy"] {
+        for ok in [true, false] {
+            let env = Env::new();
+            // Closed port for the failure case: connection refused.
+            let (url, _seen) = if ok {
+                fake_jev(200, score_winner)
+            } else {
+                (
+                    "http://127.0.0.1:9/v1/systemone".to_string(),
+                    mpsc::channel().1,
+                )
+            };
+            let out = recall_json(&env, &url, "2", engine);
+            assert!(out.status.success(), "{engine}/{ok}: {out:?}");
+            let shown = summaries(&out);
+            assert_eq!(shown.len(), 2, "{engine}/{ok}: {shown:?}");
+            for (summary, count) in access_counts(&env) {
+                let expected = u64::from(shown.contains(&summary));
+                assert_eq!(count, expected, "{engine}/ok={ok}: {summary}");
+            }
+        }
+    }
+}
+
+/// On both engines a failed rerank answers exactly like the plain recall.
+#[test]
+fn failed_rerank_equals_plain_recall_on_both_engines() {
+    for engine in ["v2", "legacy"] {
+        let env = Env::new();
+        let out = recall_json(&env, "http://127.0.0.1:9/v1/systemone", "2", engine);
+        assert!(out.status.success(), "{engine}: {out:?}");
+        let plain = recall_json(&Env::with_reranker(""), "", "2", engine);
+        assert_eq!(summaries(&out), summaries(&plain), "{engine}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("without reranking"), "{engine}: {stderr}");
+    }
+}
+
+/// Jev without its key is one more reranker failure: a warning naming
+/// the variable, and the plain recall.
+#[test]
+fn missing_jev_key_warns_and_falls_back() {
     let env = Env::new();
     // Writes the config; the call itself has the key.
     let _ = env.icm(&["topics"], None, None);
     let out = Command::new(ICM)
         .args(["--no-embeddings", "--db"])
         .arg(env.path().join("m.db"))
-        .args(["recall", "widget"])
+        .args(["recall", "widget", "-l", "2", "--format", "json"])
         .env("HOME", env.path())
         .env("ICM_CONFIG", env.path().join("config.toml"))
+        .env("XDG_DATA_HOME", env.path().join("data"))
         .env_remove("TYPESAFE_API_KEY")
         .output()
         .unwrap();
-    assert!(!out.status.success());
+    assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("TYPESAFE_API_KEY"));
+    let plain = recall_json(&Env::with_reranker(""), "", "2", "v2");
+    assert_eq!(summaries(&out), summaries(&plain));
+}
+
+/// A plain-http endpoint off the loopback warns once that the key and
+/// memories would travel in clear; the loopback default does not.
+#[test]
+fn cleartext_remote_url_warns_once() {
+    let env = Env::with_reranker("laya");
+    let out = recall_json(&env, "http://reranker.invalid:8000/v1/systemone", "2", "v2");
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("unencrypted").count(), 1, "{stderr}");
+
+    let out = recall_json(&env, "http://127.0.0.1:9/v1/systemone", "2", "v2");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unencrypted"));
 }
 
 #[test]

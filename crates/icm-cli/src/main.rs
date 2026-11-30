@@ -5498,11 +5498,7 @@ fn cmd_hook_prompt(
     // `[recall]` was documented but never read: the hook always injected 5
     // memories, `enabled = false` included. It turns off the injection
     // only; the extraction below still runs.
-    let words = message
-        .split_whitespace()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .count();
-    if recall_cfg.enabled && words >= recall_cfg.min_prompt_words {
+    if recall_cfg.enabled && prompt_word_count(message) >= recall_cfg.min_prompt_words {
         let from_server = Some(recall_cfg.server_url.trim())
             .filter(|url| !url.is_empty())
             .and_then(|url| {
@@ -5533,8 +5529,9 @@ fn cmd_hook_prompt(
             .into_iter()
             .filter(|m| !seen.contains(&m.id))
             .collect();
-        let ids: Vec<String> = fresh.iter().map(|m| m.id.clone()).collect();
-        let ctx = extract::render_recall_context(fresh);
+        // Only the memories actually rendered: a paraphrase or a memory past
+        // the size cap left out now can still come on a later prompt.
+        let (ctx, ids) = extract::render_recall_context_with_ids(fresh);
         if !ctx.is_empty() {
             emit_hook_context(&ctx);
             if let Some(path) = &seen_file {
@@ -5586,6 +5583,32 @@ fn cmd_hook_prompt(
     Ok(())
 }
 
+/// Words of a prompt, for `[recall] min_prompt_words`: whitespace-separated
+/// tokens with a letter or digit, except that every Han, Hiragana, Katakana
+/// or Hangul character counts as one word. Chinese and Japanese put no space
+/// between words and a Korean word is often two syllables, so "数据库迁移失败"
+/// (one token) or "배포 실패" (two) would otherwise get no recall.
+fn prompt_word_count(message: &str) -> usize {
+    message
+        .split_whitespace()
+        .map(|token| {
+            let cjk = token.chars().filter(|c| is_cjk(*c)).count();
+            let other = token.chars().any(|c| c.is_alphanumeric() && !is_cjk(c));
+            cjk + usize::from(other)
+        })
+        .sum()
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}'   // Hiragana, Katakana
+        | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+        | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{AC00}'..='\u{D7A3}' // Hangul syllables
+    )
+}
+
 /// Where the hook keeps the ids of the memories it injected in a session
 /// (one per line), or `None` without a usable `session_id`.
 fn seen_recall_path(json: &Value) -> Option<PathBuf> {
@@ -5598,7 +5621,18 @@ fn seen_recall_path(json: &Value) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(std::env::temp_dir().join("icm-hook-recall").join(id))
+    Some(seen_recall_dir().join(id))
+}
+
+/// One directory per user under the temp dir: on a shared `/tmp`, another
+/// user's directory must not block this one, nor be readable by it.
+fn seen_recall_dir() -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: getuid has no precondition and cannot fail.
+    let name = format!("icm-hook-recall-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = String::from("icm-hook-recall");
+    std::env::temp_dir().join(name)
 }
 
 fn read_seen_ids(path: &Path) -> std::collections::HashSet<String> {
@@ -5612,7 +5646,11 @@ fn read_seen_ids(path: &Path) -> std::collections::HashSet<String> {
 fn record_seen_ids(path: &Path, ids: &[String]) {
     use std::io::Write as _;
     let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(dir).is_err() {
         return;
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -8995,6 +9033,23 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
 #[cfg(test)]
 mod binary_in_path_tests {
     use super::*;
+
+    #[test]
+    fn prompt_word_count_counts_cjk_characters() {
+        assert_eq!(prompt_word_count("kubernetes ok"), 2);
+        assert_eq!(prompt_word_count("ok"), 1);
+        assert_eq!(prompt_word_count("  -- ?"), 0);
+        // No space between Chinese or Japanese words; Korean words are short.
+        assert_eq!(prompt_word_count("数据库迁移失败"), 7);
+        assert_eq!(prompt_word_count("デプロイ失敗"), 6);
+        assert_eq!(prompt_word_count("배포 실패"), 4);
+        assert_eq!(prompt_word_count("API失败"), 3);
+        // All three get recall with the default min_prompt_words = 3.
+        let min = config::RecallConfig::default().min_prompt_words;
+        for p in ["数据库迁移失败", "デプロイ失敗", "배포 실패"] {
+            assert!(prompt_word_count(p) >= min, "{p}");
+        }
+    }
 
     /// Issue #428: `binary_in_path` must find a real, definitely-installed
     /// binary. `cargo` itself is the safest choice — every CI job (and any

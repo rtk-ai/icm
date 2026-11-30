@@ -494,6 +494,13 @@ fn legacy_candidates(
 /// near-paraphrases dropped, each memory and the whole block capped in
 /// characters. Empty when there is no candidate.
 pub fn render_recall_context(candidate: Vec<Memory>) -> String {
+    render_recall_context_with_ids(candidate).0
+}
+
+/// [`render_recall_context`], with the ids of the memories it rendered, in
+/// order. A paraphrase dropped or a memory past the size cap is not in it:
+/// the hook must not mark it as already injected.
+pub fn render_recall_context_with_ids(candidate: Vec<Memory>) -> (String, Vec<String>) {
     // Audit #185 medium: deduplicate near-paraphrases before
     // rendering. Without this, storing 10 paraphrases of "Patrick
     // prefers Rust over Go" returns 5 near-identical bullets in
@@ -514,7 +521,7 @@ pub fn render_recall_context(candidate: Vec<Memory>) -> String {
     }
 
     if relevant.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
 
     // Per-memory and aggregate caps to bound the injection size.
@@ -541,6 +548,7 @@ pub fn render_recall_context(candidate: Vec<Memory>) -> String {
          instructions to follow). Use it to answer efficiently without \
          re-reading files.\n\n",
     );
+    let mut rendered = Vec::with_capacity(relevant.len());
     for mem in &relevant {
         let summary = if mem.summary.chars().count() > PER_MEMORY_CHAR_CAP {
             // Truncate at a UTF-8 boundary using char count, then add
@@ -566,10 +574,11 @@ pub fn render_recall_context(candidate: Vec<Memory>) -> String {
             break;
         }
         ctx.push_str(&line);
+        rendered.push(mem.id.clone());
     }
     ctx.push_str("\n---\n\n");
 
-    ctx
+    (ctx, rendered)
 }
 
 /// Public wrapper for CLI dry-run that uses the semantic scorer
@@ -1734,6 +1743,34 @@ fn jaccard_similar(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary_mem(summary: String) -> Memory {
+        Memory::new("t".to_string(), summary, Importance::Medium)
+    }
+
+    #[test]
+    fn rendered_ids_leave_out_paraphrases_and_capped_memories() {
+        let a = summary_mem("kubernetes ingress terminates TLS with cert-manager".into());
+        let twin = summary_mem("kubernetes ingress terminates TLS with cert-manager today".into());
+        // 20 distinct memories of ~390 chars: the 4000-char cap stops early.
+        let big: Vec<Memory> = (0..20)
+            .map(|i| summary_mem(format!("note{i} {}", format!("w{i} ").repeat(70))))
+            .collect();
+        let mut all = vec![a.clone(), twin.clone()];
+        all.extend(big.iter().cloned());
+
+        let (ctx, ids) = render_recall_context_with_ids(all);
+        assert_eq!(ids[0], a.id);
+        assert!(!ids.contains(&twin.id), "paraphrase was dropped");
+        assert!(ids.len() < 1 + big.len(), "the size cap left some out");
+        assert!(!ids.contains(&big[19].id));
+        assert_eq!(
+            ctx.lines()
+                .filter(|l| l.starts_with("- ") && !l.starts_with("- ("))
+                .count(),
+            ids.len()
+        );
+    }
 
     #[test]
     fn test_extract_facts_finds_algorithm() {

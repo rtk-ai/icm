@@ -195,6 +195,7 @@ server_token_env = ""
 server_limit = 10
 server_timeout_ms = 800
 # Prompts with fewer words get no recall ("ok", "oui"). 0: every prompt.
+# Each Han, kana or Hangul character counts as one word.
 min_prompt_words = 3
 # Leave out memories already injected earlier in the same session (they
 # are still in the context). Reset when the session starts or compacts.

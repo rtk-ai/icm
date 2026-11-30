@@ -261,7 +261,8 @@ pub struct RecallConfig {
     /// How long the hook waits for the server, in milliseconds.
     pub server_timeout_ms: u64,
     /// Prompts with fewer words get no recall ("ok", "oui", "go on"):
-    /// they carry nothing to search for. 0 recalls on every prompt.
+    /// they carry nothing to search for. 0 recalls on every prompt. Each
+    /// Han, kana or Hangul character counts as one word.
     pub min_prompt_words: usize,
     /// Leave out the memories already injected earlier in the session: they
     /// are still in the context, and each copy is reread on every later call.

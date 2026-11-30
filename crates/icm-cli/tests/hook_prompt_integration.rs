@@ -185,6 +185,59 @@ fn hook_prompt_repeats_memories_when_skip_seen_is_off() {
     assert_eq!(injected_in(tmp.path(), &db, Some(&config), "s1", ask), 5);
 }
 
+/// A paraphrase the render drops is not marked as injected: it comes on a
+/// later prompt of the same session, once its twin is left out as seen.
+#[test]
+fn hook_prompt_marks_only_rendered_memories_as_seen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let db = home.join("memories.db").to_str().unwrap().to_string();
+    for fact in [
+        "kubernetes ingress terminates TLS with cert-manager issuer letsencrypt",
+        "kubernetes ingress terminates TLS with cert-manager issuer letsencrypt now",
+        "kubernetes horizontal autoscaler targets seventy percent cpu",
+    ] {
+        let out = icm(
+            home,
+            None,
+            &["--db", &db, "store", "-t", "decisions-myproj", "-c", fact],
+            None,
+        );
+        assert!(out.status.success());
+    }
+    let ask = "what do we know about kubernetes here?";
+    // One of the two paraphrases is dropped at render.
+    assert_eq!(injected_in(home, &db, None, "s1", ask), 2);
+    // The dropped one was not marked as seen.
+    assert_eq!(injected_in(home, &db, None, "s1", ask), 1);
+    assert_eq!(injected_in(home, &db, None, "s1", ask), 0);
+}
+
+/// "kubernetes 部署失败" is two tokens but five words: it gets recall.
+#[test]
+fn hook_prompt_counts_cjk_characters_as_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = seeded(tmp.path());
+    let input = serde_json::json!({
+        "user_message": "kubernetes 部署失败",
+        "cwd": "/work/myproj",
+        "session_id": "s1"
+    })
+    .to_string();
+    let out = icm(
+        tmp.path(),
+        None,
+        &["--db", &db, "hook", "prompt"],
+        Some(&input),
+    );
+    assert!(out.status.success());
+    let lines = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("- kubernetes"))
+        .count();
+    assert!(lines > 0, "no recall for a CJK prompt");
+}
+
 /// A running `icm serve --http` on a free loopback port, over `db`, killed
 /// on drop.
 struct Server {

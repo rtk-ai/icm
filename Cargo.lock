@@ -2308,6 +2308,7 @@ dependencies = [
  "sqlite-vec",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "ureq 2.12.1",
  "zerocopy",

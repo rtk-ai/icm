@@ -119,6 +119,71 @@ fn test_search_hybrid() {
     assert!(results[0].1 > 0.0);
 }
 
+/// Collects formatted log output so a test can assert a warning was emitted.
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A row that fails to decode must not vanish silently from hybrid
+/// search: the good rows are still returned and the bad one is logged,
+/// without leaking memory content into the log line.
+#[test]
+fn test_search_hybrid_logs_undecodable_fts_row() {
+    let store = test_store();
+    let good = store
+        .store(make_memory("widgets", "widget alpha decodes fine"))
+        .unwrap();
+    let bad = store
+        .store(make_memory("widgets", "widget beta secretcontent"))
+        .unwrap();
+    // access_count is read as u32: a negative value fails to decode.
+    store
+        .conn
+        .execute(
+            "UPDATE memories SET access_count = -1 WHERE id = ?1",
+            params![bad],
+        )
+        .unwrap();
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    let results = tracing::subscriber::with_default(subscriber, || {
+        store.search_hybrid("widget", &[0.0; 384], 10).unwrap()
+    });
+
+    let ids: Vec<&str> = results.iter().map(|(m, _)| m.id.as_str()).collect();
+    assert_eq!(ids, vec![good.as_str()]);
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("hybrid search FTS skipped a row that failed to decode"),
+        "missing warning, got: {logs}"
+    );
+    assert!(
+        !logs.contains("secretcontent"),
+        "log leaked content: {logs}"
+    );
+}
+
 /// Audit regression: `1.0 / (1.0 + rank.abs())` inverted FTS relevance —
 /// a stronger bm25 match (more negative rank) scored LOWER than a weak
 /// one. Neither memory has an embedding, which isolates the FTS

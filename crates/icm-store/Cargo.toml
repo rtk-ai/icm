@@ -63,3 +63,4 @@ base64 = { version = "0.23", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = { workspace = true }

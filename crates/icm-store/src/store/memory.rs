@@ -358,8 +358,17 @@ impl MemoryStore for SqliteStore {
         let rows = stmt.query_map(&*params, row_to_memory).map_err(db_err)?;
 
         let mut memory_map: std::collections::HashMap<String, Memory> = HashMap::new();
-        for row in rows.flatten() {
-            memory_map.insert(row.id.clone(), row);
+        for row in rows {
+            match row {
+                Ok(memory) => {
+                    memory_map.insert(memory.id.clone(), memory);
+                }
+                // A row that fails to decode drops out of the vector ranking;
+                // log it so the gap has a visible cause.
+                Err(e) => {
+                    tracing::warn!(error = %e, "vector search skipped a row that failed to decode")
+                }
+            }
         }
 
         // Reassemble in KNN order with similarity scores
@@ -433,8 +442,19 @@ impl MemoryStore for SqliteStore {
                     tracing::warn!(error = %e, "hybrid search FTS query failed; vector ranking only")
                 })
         {
-            for row in rows.flatten() {
-                let (memory, rank) = row;
+            for row in rows {
+                let (memory, rank) = match row {
+                    Ok(row) => row,
+                    // A row that fails to decode drops out of the keyword
+                    // ranking; log it so the gap has a visible cause.
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "hybrid search FTS skipped a row that failed to decode"
+                        );
+                        continue;
+                    }
+                };
                 // FTS5 bm25 rank is <= 0, MORE negative = MORE
                 // relevant. `1.0 / (1.0 + |rank|)` inverted this: it
                 // DECREASES as relevance increases (audit finding,

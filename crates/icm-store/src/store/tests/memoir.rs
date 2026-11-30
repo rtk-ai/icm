@@ -493,3 +493,25 @@ fn memoir_without_ontology_stays_free_form() {
         .add_link(ConceptLink::new(a, b, Relation::PartOf))
         .unwrap();
 }
+
+#[test]
+fn corrupt_ontology_json_is_an_error_not_free_form() {
+    let store = test_store();
+    let mut m = make_memoir("ops");
+    m.ontology = Some(ops_ontology());
+    let mid = store.create_memoir(m).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE memoirs SET ontology = '{not json' WHERE id = ?1",
+            [&mid],
+        )
+        .unwrap();
+
+    let err = store.get_memoir(&mid).unwrap_err().to_string();
+    assert!(err.contains("corrupt ontology"), "{err}");
+    // Enforcement fails closed: the untyped concept is not accepted.
+    let untyped = Concept::new(mid.clone(), "x".into(), "d".into());
+    assert!(store.add_concept(untyped).is_err());
+    assert!(store.list_concepts(&mid).unwrap().is_empty());
+}

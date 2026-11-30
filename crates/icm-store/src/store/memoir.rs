@@ -8,16 +8,32 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 fn row_to_memoir(row: &rusqlite::Row) -> rusqlite::Result<Memoir> {
+    let id: String = row.get(0)?;
+    // A corrupt ontology is an error, never a silent fallback to the
+    // free-form mode: that would quietly drop every constraint the memoir
+    // declared.
+    let ontology = match row.get::<_, Option<String>>(6)? {
+        None => None,
+        Some(json) => Some(serde_json::from_str(&json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                format!(
+                    "memoir {id} has a corrupt ontology ({e}); reset it with \
+                     `UPDATE memoirs SET ontology = NULL WHERE id = '{id}'`"
+                )
+                .into(),
+            )
+        })?),
+    };
     Ok(Memoir {
-        id: row.get(0)?,
+        id,
         name: row.get(1)?,
         description: row.get(2)?,
         created_at: parse_dt(&row.get::<_, String>(3)?),
         updated_at: parse_dt(&row.get::<_, String>(4)?),
         consolidation_threshold: row.get::<_, u32>(5)?,
-        ontology: row
-            .get::<_, Option<String>>(6)?
-            .and_then(|json| serde_json::from_str(&json).ok()),
+        ontology,
     })
 }
 

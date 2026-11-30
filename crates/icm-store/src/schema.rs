@@ -27,6 +27,22 @@ fn add_column_if_missing(conn: &Connection, alter_sql: &str) -> Result<(), IcmEr
     }
 }
 
+/// True when `table` has a column named `column`. Read-only; any error
+/// reads as "missing" so the caller falls back to the migrations.
+///
+/// `schema_is_current` uses it for columns added by features developed in
+/// parallel: two branches that each bump `SCHEMA_VERSION` to the same
+/// value would otherwise let a database migrated by one binary skip the
+/// other's columns once both are merged.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 /// Dimension the existing `vec_memories` index was created with, read from
 /// its own DDL (`embedding float[N]`). This is the authoritative value:
 /// `icm_metadata.embedding_dims` can be missing (legacy DBs) or stale.
@@ -127,6 +143,11 @@ fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .ok();
     if version != Some(SCHEMA_VERSION) {
+        return false;
+    }
+    // Version 2 was also used by the link-provenance migration: a database
+    // stamped by that binary lacks this column and must still migrate.
+    if !column_exists(conn, "memoirs", "ontology") {
         return false;
     }
     let stored_dims: Option<usize> = conn
@@ -1614,6 +1635,24 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// `SCHEMA_VERSION` 2 was also claimed by the link-provenance
+    /// migration, developed in parallel. A database stamped 2 by that
+    /// binary has no `memoirs.ontology`; it must not be treated as current.
+    #[test]
+    fn version_stamp_without_ontology_column_still_migrates() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE memoirs DROP COLUMN ontology;")
+            .unwrap();
+        assert!(!schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+
+        init_db(&conn).unwrap();
+
+        assert!(column_exists(&conn, "memoirs", "ontology"));
+        assert!(schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
     }
 
     /// The reported failure: with several agent sessions on one database,

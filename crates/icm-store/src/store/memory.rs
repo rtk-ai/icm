@@ -358,8 +358,17 @@ impl MemoryStore for SqliteStore {
         let rows = stmt.query_map(&*params, row_to_memory).map_err(db_err)?;
 
         let mut memory_map: std::collections::HashMap<String, Memory> = HashMap::new();
-        for row in rows.flatten() {
-            memory_map.insert(row.id.clone(), row);
+        for row in rows {
+            match row {
+                Ok(memory) => {
+                    memory_map.insert(memory.id.clone(), memory);
+                }
+                // A row that fails to decode drops out of the vector ranking;
+                // log it so the gap has a visible cause.
+                Err(e) => {
+                    tracing::warn!(error = %e, "vector search skipped a row that failed to decode")
+                }
+            }
         }
 
         // Reassemble in KNN order with similarity scores
@@ -417,16 +426,35 @@ impl MemoryStore for SqliteStore {
         let mut fts_scores: HashMap<String, f32> = HashMap::with_capacity(pool_size);
         let mut all_memories: HashMap<String, Memory> = HashMap::with_capacity(pool_size);
 
+        // An FTS failure leaves a vector-only ranking; log it so the missing
+        // keyword signal has a visible cause.
         if !sanitized.is_empty()
-            && let Ok(mut stmt) = self.conn.prepare(fts_sql)
-            && let Ok(rows) = stmt.query_map(params![sanitized, pool_size as i64], |row| {
-                let memory = row_to_memory(row)?;
-                let rank: f32 = row.get(15)?;
-                Ok((memory, rank))
+            && let Ok(mut stmt) = self.conn.prepare(fts_sql).inspect_err(|e| {
+                tracing::warn!(error = %e, "hybrid search FTS prepare failed; vector ranking only")
             })
+            && let Ok(rows) = stmt
+                .query_map(params![sanitized, pool_size as i64], |row| {
+                    let memory = row_to_memory(row)?;
+                    let rank: f32 = row.get(15)?;
+                    Ok((memory, rank))
+                })
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "hybrid search FTS query failed; vector ranking only")
+                })
         {
-            for row in rows.flatten() {
-                let (memory, rank) = row;
+            for row in rows {
+                let (memory, rank) = match row {
+                    Ok(row) => row,
+                    // A row that fails to decode drops out of the keyword
+                    // ranking; log it so the gap has a visible cause.
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "hybrid search FTS skipped a row that failed to decode"
+                        );
+                        continue;
+                    }
+                };
                 // FTS5 bm25 rank is <= 0, MORE negative = MORE
                 // relevant. `1.0 / (1.0 + |rank|)` inverted this: it
                 // DECREASES as relevance increases (audit finding,

@@ -142,8 +142,9 @@ pub struct FastEmbedder {
 /// fixed too).
 pub const DEFAULT_MODEL: &str = "Qdrant/multilingual-e5-large-onnx";
 
-/// Resolve a model string (e.g. `"intfloat/multilingual-e5-base"`,
-/// `"BAAI/bge-m3"`) to (EmbeddingModel, dimensions).
+/// Resolve a model string (either a HuggingFace-style `model_code` such as
+/// `"intfloat/multilingual-e5-base"` or a `fastembed::EmbeddingModel` variant
+/// name such as `"EmbeddingGemma300MQ4"`) to `(EmbeddingModel, dimensions)`.
 ///
 /// Deliberately not `str::parse::<EmbeddingModel>()`: fastembed 6 changed
 /// `FromStr` to match the enum variant's `Debug` representation
@@ -152,14 +153,33 @@ pub const DEFAULT_MODEL: &str = "Qdrant/multilingual-e5-large-onnx";
 /// fastembed doc/example use for display) — silently breaking every
 /// HuggingFace-style name this codebase's config, CLI docs and tests use
 /// (caught by `e5_models_use_instruction_prefixes` failing on the v4→v6
-/// bump). Look up by `model_code` directly via `list_supported_models`
-/// instead, so those names keep working regardless of how fastembed's own
-/// `FromStr` behaves release to release.
+/// bump).
+///
+/// Matching `model_code` alone, however, has two issues when quantized and
+/// unquantized variants share a `model_code` (e.g. `EmbeddingGemma300M` /
+/// `EmbeddingGemma300MQ` / `EmbeddingGemma300MQ4`, `AllMiniLML12V2` /
+/// `AllMiniLML12V2Q`, `NomicEmbedTextV15` / `NomicEmbedTextV15Q`,
+/// `SnowflakeArcticEmbed*` / `*Q`):
+/// 1. `fastembed::TextEmbedding::list_supported_models()` collects from a
+///    `HashMap`, so `.find()` picked a random variant per process.
+/// 2. Specific quantized variants could not be selected unambiguously.
+///
+/// Look up by `model_code` first and tie-break deterministically by variant
+/// name (selecting the unquantized base variant, which is always the shortest
+/// prefix), then fall back to matching the enum variant's `Debug` name ASCII
+/// case-insensitively (matching `embedding_policy::decide`).
 fn resolve_model(name: &str) -> IcmResult<(EmbeddingModel, usize)> {
-    TextEmbedding::list_supported_models()
-        .into_iter()
-        .find(|info| info.model_code.eq_ignore_ascii_case(name))
-        .map(|info| (info.model, info.dim))
+    let models = TextEmbedding::list_supported_models();
+    models
+        .iter()
+        .filter(|info| info.model_code.eq_ignore_ascii_case(name))
+        .min_by_key(|info| format!("{:?}", info.model))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|info| format!("{:?}", info.model).eq_ignore_ascii_case(name))
+        })
+        .map(|info| (info.model.clone(), info.dim))
         .ok_or_else(|| IcmError::Embedding(format!("Unknown embedding model: {name}")))
 }
 
@@ -169,14 +189,25 @@ impl FastEmbedder {
         Self::with_model(DEFAULT_MODEL)
     }
 
-    /// Create with a specific model by name (e.g. "intfloat/multilingual-e5-small").
-    pub fn with_model(model_name: &str) -> Self {
-        let dims = resolve_model(model_name).map(|(_, d)| d).unwrap_or(384);
-        Self {
+    /// Create with a specific model by name, failing immediately if `model_name`
+    /// does not match any supported `fastembed` `model_code` or variant name.
+    pub fn try_with_model(model_name: &str) -> IcmResult<Self> {
+        let (_, dims) = resolve_model(model_name)?;
+        Ok(Self {
             model: Mutex::new(None),
             model_name: model_name.to_string(),
             dims,
-        }
+        })
+    }
+
+    /// Create with a specific model by name (e.g. `"intfloat/multilingual-e5-small"`
+    /// or `"EmbeddingGemma300MQ4"`).
+    pub fn with_model(model_name: &str) -> Self {
+        Self::try_with_model(model_name).unwrap_or_else(|_| Self {
+            model: Mutex::new(None),
+            model_name: model_name.to_string(),
+            dims: crate::DEFAULT_EMBEDDING_DIMS,
+        })
     }
 
     /// Run `f` against the lazily-initialized model, holding the lock for
@@ -312,6 +343,9 @@ mod tests {
             "Qdrant/multilingual-e5-large-onnx",
             "intfloat/multilingual-e5-base",
             "intfloat/multilingual-e5-small",
+            "MultilingualE5Large",
+            "MultilingualE5Base",
+            "MultilingualE5Small",
         ] {
             let embedder = FastEmbedder::with_model(model);
             assert_eq!(
@@ -320,6 +354,107 @@ mod tests {
                 "expected e5 instruction prefixes for {model}"
             );
         }
+    }
+
+    #[test]
+    fn quantized_variants_with_shared_model_code_resolve_by_variant_name() {
+        // Bare model_code lookup deterministically selects the unquantized base
+        // model despite `list_supported_models()` returning HashMap order.
+        for (code, expected_model, expected_dim) in [
+            (
+                "onnx-community/embeddinggemma-300m-ONNX",
+                EmbeddingModel::EmbeddingGemma300M,
+                768,
+            ),
+            (
+                "Xenova/all-MiniLM-L12-v2",
+                EmbeddingModel::AllMiniLML12V2,
+                384,
+            ),
+            (
+                "nomic-ai/nomic-embed-text-v1.5",
+                EmbeddingModel::NomicEmbedTextV15,
+                768,
+            ),
+            (
+                "snowflake/snowflake-arctic-embed-xs",
+                EmbeddingModel::SnowflakeArcticEmbedXS,
+                384,
+            ),
+        ] {
+            assert_eq!(
+                resolve_model(code).unwrap(),
+                (expected_model, expected_dim),
+                "unexpected base resolution for {code}"
+            );
+        }
+        // Quantized variants sharing the same model_code are selectable by variant name
+        // (ASCII case-insensitively, matching `embedding_policy::decide`).
+        for (name, expected_model, expected_dim) in [
+            (
+                "EmbeddingGemma300MQ4",
+                EmbeddingModel::EmbeddingGemma300MQ4,
+                768,
+            ),
+            (
+                "embeddinggemma300mq4",
+                EmbeddingModel::EmbeddingGemma300MQ4,
+                768,
+            ),
+            (
+                "EmbeddingGemma300MQ",
+                EmbeddingModel::EmbeddingGemma300MQ,
+                768,
+            ),
+            ("AllMiniLML12V2Q", EmbeddingModel::AllMiniLML12V2Q, 384),
+            (
+                "NomicEmbedTextV15Q",
+                EmbeddingModel::NomicEmbedTextV15Q,
+                768,
+            ),
+            (
+                "MxbaiEmbedLargeV1Q",
+                EmbeddingModel::MxbaiEmbedLargeV1Q,
+                1024,
+            ),
+            ("GTEBaseENV15Q", EmbeddingModel::GTEBaseENV15Q, 768),
+            (
+                "SnowflakeArcticEmbedXSQ",
+                EmbeddingModel::SnowflakeArcticEmbedXSQ,
+                384,
+            ),
+        ] {
+            assert_eq!(
+                resolve_model(name).unwrap(),
+                (expected_model, expected_dim),
+                "unexpected resolution for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_supported_fastembed_model_is_reachable_by_variant_name() {
+        for info in TextEmbedding::list_supported_models() {
+            let variant = format!("{:?}", info.model);
+            let resolved = resolve_model(&variant).unwrap_or_else(|e| {
+                panic!(
+                    "variant {variant} ({}) failed to resolve: {e}",
+                    info.model_code
+                )
+            });
+            assert_eq!(resolved, (info.model, info.dim), "mismatch for {variant}");
+        }
+    }
+
+    #[test]
+    fn try_with_model_validates_known_and_unknown_names() {
+        assert!(FastEmbedder::try_with_model("does/not-exist").is_err());
+
+        let gemma_q4 = FastEmbedder::try_with_model("EmbeddingGemma300MQ4").unwrap();
+        assert_eq!(gemma_q4.dimensions(), 768);
+
+        let arctic_xs_q = FastEmbedder::try_with_model("SnowflakeArcticEmbedXSQ").unwrap();
+        assert_eq!(arctic_xs_q.dimensions(), 384);
     }
 
     #[test]

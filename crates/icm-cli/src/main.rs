@@ -2105,35 +2105,10 @@ fn report_embedding_warning(warning: &str, quiet: bool) {
     }
 }
 
-/// fastembed model codes that really produce 384-dimension vectors.
-/// `FastEmbedder::with_model` also reports 384 for any name it cannot
-/// resolve, so 384 alone does not prove the model exists. A 384-dimension
-/// model missing from this list is treated as unknown, which errs towards
-/// keyword-only, never towards mixing vector spaces.
-#[cfg(feature = "embeddings")]
-const FASTEMBED_384_DIM_MODELS: &[&str] = &[
-    "intfloat/multilingual-e5-small",
-    "Qdrant/all-MiniLM-L6-v2-onnx",
-    "Xenova/all-MiniLM-L6-v2",
-    "Xenova/all-MiniLM-L12-v2",
-    "Xenova/bge-small-en-v1.5",
-    "Qdrant/bge-small-en-v1.5-onnx-Q",
-    "Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q",
-    "Xenova/paraphrase-multilingual-MiniLM-L12-v2",
-    "snowflake/snowflake-arctic-embed-xs",
-    "snowflake/snowflake-arctic-embed-s",
-];
-
 /// Embedder for `model`, or `None` when this binary does not know it.
 #[cfg(feature = "embeddings")]
 fn load_known_embedder(model: &str) -> Option<icm_core::FastEmbedder> {
-    use icm_core::Embedder as _;
-    let embedder = icm_core::FastEmbedder::with_model(model);
-    let unresolved = embedder.dimensions() == 384
-        && !FASTEMBED_384_DIM_MODELS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(model));
-    (!unresolved).then_some(embedder)
+    icm_core::FastEmbedder::try_with_model(model).ok()
 }
 
 #[cfg(not(feature = "embeddings"))]
@@ -19201,6 +19176,30 @@ mod embedding_guard_tests {
         assert!(embedder.is_some());
         drop(store);
         assert_eq!(state(&db).model, None);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn load_known_embedder_accepts_quantized_variants_and_rejects_unknown() {
+        use icm_core::Embedder as _;
+
+        assert!(load_known_embedder("vendor/does-not-exist").is_none());
+
+        for (model, expected_dims) in [
+            ("EmbeddingGemma300MQ4", 768),
+            ("embeddinggemma300mq4", 768),
+            ("SnowflakeArcticEmbedXSQ", 384),
+            ("AllMiniLML12V2Q", 384),
+            ("intfloat/multilingual-e5-small", 384),
+        ] {
+            let embedder = load_known_embedder(model)
+                .unwrap_or_else(|| panic!("expected {model} to be recognized"));
+            assert_eq!(
+                embedder.dimensions(),
+                expected_dims,
+                "unexpected dims for {model}"
+            );
+        }
     }
 
     /// The incident: a database embedded at 768 dimensions by a previous

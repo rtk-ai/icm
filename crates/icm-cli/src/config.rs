@@ -276,6 +276,13 @@ pub struct RecallConfig {
     /// How long `icm recall` waits for the reranker, in milliseconds. Past
     /// it, or on any error, results keep their local order (with a warning).
     pub reranker_timeout_ms: u64,
+    /// Prompts with fewer words get no recall ("ok", "oui", "go on"):
+    /// they carry nothing to search for. 0 recalls on every prompt. Each
+    /// Han, kana or Hangul character counts as one word.
+    pub min_prompt_words: usize,
+    /// Leave out the memories already injected earlier in the session: they
+    /// are still in the context, and each copy is reread on every later call.
+    pub skip_seen: bool,
 }
 
 /// Wake-up pack settings (SessionStart hook).
@@ -448,6 +455,17 @@ pub struct HttpConfig {
     pub header_timeout_secs: u64,
     /// Requests handled at once; more get 503 instead of queuing.
     pub max_concurrent: usize,
+    /// Serve the Agent Memory Leaderboard API (`POST /aml/add`,
+    /// `POST /aml/search`), one database per `user_id` in `aml_dir`.
+    pub aml: bool,
+    /// Where the leaderboard databases go. Empty: `<data dir>/aml`.
+    pub aml_dir: String,
+    /// Most `user_id` databases `aml_dir` may hold; an `/aml/add` for a
+    /// new user past it gets 403, so a token holder cannot fill the disk.
+    pub aml_max_users: usize,
+    /// Largest `/aml/add` body, in MiB: a whole conversation goes in one
+    /// request, more than axum's 2 MB default.
+    pub aml_max_body_mb: usize,
     pub tls: TlsConfig,
 }
 
@@ -459,6 +477,10 @@ impl Default for HttpConfig {
             request_timeout_secs: 60,
             header_timeout_secs: 10,
             max_concurrent: 32,
+            aml: false,
+            aml_dir: String::new(),
+            aml_max_users: 10_000,
+            aml_max_body_mb: 16,
             tls: TlsConfig::default(),
         }
     }
@@ -582,6 +604,11 @@ impl Default for RecallConfig {
             reranker_url: String::new(),
             reranker_api_key_env: String::new(),
             reranker_timeout_ms: 10_000,
+            // Measured over 30 days of sessions: 9% of the recalls answered a
+            // prompt of 3 words or fewer, 38% of the injected memories were
+            // already in the session, 75% of the recall tokens reread later.
+            min_prompt_words: 3,
+            skip_seen: true,
         }
     }
 }

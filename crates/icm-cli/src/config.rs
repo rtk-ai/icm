@@ -432,6 +432,17 @@ pub struct HttpConfig {
     pub header_timeout_secs: u64,
     /// Requests handled at once; more get 503 instead of queuing.
     pub max_concurrent: usize,
+    /// Serve the Agent Memory Leaderboard API (`POST /aml/add`,
+    /// `POST /aml/search`), one database per `user_id` in `aml_dir`.
+    pub aml: bool,
+    /// Where the leaderboard databases go. Empty: `<data dir>/aml`.
+    pub aml_dir: String,
+    /// Most `user_id` databases `aml_dir` may hold; an `/aml/add` for a
+    /// new user past it gets 403, so a token holder cannot fill the disk.
+    pub aml_max_users: usize,
+    /// Largest `/aml/add` body, in MiB: a whole conversation goes in one
+    /// request, more than axum's 2 MB default.
+    pub aml_max_body_mb: usize,
     pub tls: TlsConfig,
 }
 
@@ -443,6 +454,10 @@ impl Default for HttpConfig {
             request_timeout_secs: 60,
             header_timeout_secs: 10,
             max_concurrent: 32,
+            aml: false,
+            aml_dir: String::new(),
+            aml_max_users: 10_000,
+            aml_max_body_mb: 16,
             tls: TlsConfig::default(),
         }
     }

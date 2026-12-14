@@ -41,6 +41,22 @@ fn test_sanitize_fts_query_any() {
     );
 }
 
+/// Concept ranking ORs the query words, so stop words and one-letter tokens
+/// must go: otherwise "what is the ..." matches every concept on "the".
+#[test]
+fn test_sanitize_fts_query_content_any_drops_stop_words() {
+    assert_eq!(
+        sanitize_fts_query_content_any("What is the checkout API for?"),
+        "\"checkout\" OR \"API\""
+    );
+    assert_eq!(
+        sanitize_fts_query_content_any("pourquoi le cache est lent"),
+        "\"cache\" OR \"lent\""
+    );
+    assert_eq!(sanitize_fts_query_content_any("what is the a"), "");
+    assert_eq!(sanitize_fts_query_content_any("x y db"), "\"db\"");
+}
+
 #[test]
 fn test_search_fts_special_chars() {
     let store = test_store();

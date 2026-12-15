@@ -47,6 +47,12 @@ const NEIGHBOR_FETCH_FACTOR: usize = 4;
 /// Shortest query word the substring fallback searches for: shorter ones
 /// ("a", "do", "to") are inside almost every text.
 const SUBSTRING_MIN_CHARS: usize = 3;
+/// Same floor for a word with a Hangul, Han or kana character: there one
+/// character is a syllable or a whole word, so two are already specific.
+const SUBSTRING_MIN_CHARS_CJK: usize = 2;
+/// Trailing Hangul syllables the fallback also tries cutting off a word:
+/// Korean attaches particles and endings ("사건은", "사건을") to the noun.
+const HANGUL_SUFFIX_MAX: usize = 2;
 /// Memories the substring fallback fetches before ordering them; the most
 /// `search_by_keywords` returns.
 const SUBSTRING_POOL: usize = 100;
@@ -54,7 +60,7 @@ const SUBSTRING_POOL: usize = 100;
 /// hundreds of memories; counting each as "used" would hold back the decay
 /// of everything a broad query touches. 20 is the most the legacy MCP
 /// recall ever recorded.
-const ACCESS_RECORD_MAX: usize = 20;
+pub const ACCESS_RECORD_MAX: usize = 20;
 
 /// Which recall implementation serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,14 +374,17 @@ fn recall_with_depth(
             .take(ACCESS_RECORD_MAX)
             .map(|h| h.memory.id.as_str())
             .collect();
-        let _ = store.batch_update_access(&ids);
+        if let Err(e) = store.batch_update_access(&ids) {
+            tracing::warn!(error = %e, "access-count update failed during recall");
+        }
     }
 
     Ok(outcome)
 }
 
 /// One query's ranking: its own embedding and date window, the ranked
-/// search, the substring fallback when no arm matched.
+/// search, the substring fallback when no arm matched, or fused with the
+/// ranked hits for a query with Hangul.
 fn rank_one(
     store: &Store,
     embedder: Option<&dyn Embedder>,
@@ -413,7 +422,12 @@ fn rank_one(
     };
     let mut ranked = store.search_ranked(&query, keep)?;
     if ranked.is_empty() {
-        ranked = substring_matches(store, text, limit, keep);
+        ranked = substring_matches(store, text, limit, false, keep);
+    } else if text.chars().any(is_hangul) {
+        // A Korean word glued to another particle is not a whole-word hit,
+        // so another query word matching elsewhere must not hide it (#539).
+        let glued = substring_matches(store, text, limit, true, keep);
+        ranked = fuse_with_substring(ranked, glued);
     }
     Ok((ranked, window))
 }
@@ -456,8 +470,96 @@ fn fuse_queries(lists: Vec<Vec<RankedHit>>) -> Vec<RankedHit> {
         .collect()
 }
 
+/// A ranked list and a substring list as one by Reciprocal Rank Fusion.
+/// A memory in both keeps its ranked hit, with its arm ranks.
+///
+/// Appended after the ranked hits, a substring match fell past the limit
+/// as soon as another query word ("2023") matched dozens of memories.
+fn fuse_with_substring(ranked: Vec<RankedHit>, substring: Vec<RankedHit>) -> Vec<RankedHit> {
+    if substring.is_empty() {
+        return ranked;
+    }
+    let ids = |l: &[RankedHit]| -> Vec<String> { l.iter().map(|h| h.memory.id.clone()).collect() };
+    let (ranked_ids, substring_ids) = (ids(&ranked), ids(&substring));
+    let lists = [
+        RankedList {
+            name: "ranked",
+            ids: &ranked_ids,
+            weight: 1.0,
+        },
+        RankedList {
+            name: "substring",
+            ids: &substring_ids,
+            weight: 1.0,
+        },
+    ];
+    let fused = rrf_fuse(&lists, RRF_K);
+    let mut hits: HashMap<String, RankedHit> = HashMap::new();
+    for hit in substring.into_iter().chain(ranked) {
+        hits.insert(hit.memory.id.clone(), hit);
+    }
+    fused
+        .into_iter()
+        .filter_map(|f| {
+            let mut hit = hits.remove(&f.id)?;
+            hit.score = f.score;
+            Some(hit)
+        })
+        .collect()
+}
+
+fn is_hangul(c: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+/// Hangul syllables and jamo, Han and kana: scripts where a character is a
+/// syllable or a word.
+fn is_cjk(c: char) -> bool {
+    is_hangul(c)
+        || ('\u{1100}'..='\u{11FF}').contains(&c)
+        || ('\u{3130}'..='\u{318F}').contains(&c)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3040}'..='\u{30FF}').contains(&c)
+}
+
+/// Words the substring fallback searches for: the query's words, plus for a
+/// word ending in Hangul the same word without its last one or two syllables.
+///
+/// The lexical index keeps "사건은" as one token, so "사건" or "사건을" match
+/// nothing; the stem, as a substring, finds the stored "사건은".
+fn substring_words(query: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut push = |word: String, min: usize| {
+        if word.chars().count() >= min && !words.contains(&word) {
+            words.push(word);
+        }
+    };
+    for word in query.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        let chars: Vec<char> = word.chars().collect();
+        let min = if chars.iter().any(|c| is_cjk(*c)) {
+            SUBSTRING_MIN_CHARS_CJK
+        } else {
+            SUBSTRING_MIN_CHARS
+        };
+        let hangul_tail = chars.iter().rev().take_while(|c| is_hangul(**c)).count();
+        push(word, min);
+        // Stems never go under the floor.
+        let longest = HANGUL_SUFFIX_MAX
+            .min(hangul_tail)
+            .min(chars.len().saturating_sub(min));
+        for cut in 1..=longest {
+            push(chars[..chars.len() - cut].iter().collect(), min);
+        }
+    }
+    words
+}
+
 /// Last resort when no arm matched anything: memories that contain a query
-/// word as a substring of their topic, summary or keywords.
+/// word as a substring of their topic, summary or keywords. With
+/// `hangul_only`, only the words with Hangul are searched, still ordered by
+/// every query word they contain: the other words had the lexical index.
 ///
 /// The lexical index matches whole words and does not stem, so without a
 /// vector arm "deploy" finds nothing in a store that only says
@@ -469,19 +571,18 @@ fn substring_matches(
     store: &Store,
     query: &str,
     limit: usize,
+    hangul_only: bool,
     keep: &dyn Fn(&Memory) -> bool,
 ) -> Vec<RankedHit> {
-    let mut words: Vec<String> = Vec::new();
-    for word in query.split(|c: char| !c.is_alphanumeric()) {
-        let word = word.to_lowercase();
-        if word.chars().count() >= SUBSTRING_MIN_CHARS && !words.contains(&word) {
-            words.push(word);
-        }
-    }
-    if words.is_empty() {
+    let words = substring_words(query);
+    let refs: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !hangul_only || w.chars().any(is_hangul))
+        .collect();
+    if refs.is_empty() {
         return Vec::new();
     }
-    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let mut found = match store.search_by_keywords(&refs, SUBSTRING_POOL) {
         Ok(found) => found,
         Err(e) => {
@@ -1638,6 +1739,94 @@ mod pipeline_tests {
         // Words under three characters are not searched, though "st" is
         // inside "grocery list".
         assert!(run(&s, None, &request("st")).unwrap().hits.is_empty());
+    }
+
+    /// Korean glues particles and endings onto the noun, and the lexical
+    /// index keeps the glued word as one token (#539).
+    #[test]
+    fn substring_fallback_finds_korean_nouns_with_other_particles() {
+        let s = store();
+        let id = add(&s, "ko-fixture", "사건은 2023년에 발생했습니다", None);
+        add(&s, "ko-fixture", "회의는 내일입니다", None);
+
+        for query in ["사건은", "사건", "사건을", "발생"] {
+            let out = run(&s, None, &request(query)).unwrap();
+            let ids: Vec<&str> = out.hits.iter().map(|h| h.memory.id.as_str()).collect();
+            assert_eq!(ids, vec![id.as_str()], "query {query}");
+        }
+        // One syllable is too short, and no stem goes under two.
+        assert!(run(&s, None, &request("사")).unwrap().hits.is_empty());
+    }
+
+    #[test]
+    fn substring_words_stem_hangul_only() {
+        assert_eq!(substring_words("사건을"), vec!["사건을", "사건"]);
+        assert_eq!(substring_words("사건"), vec!["사건"]);
+        assert!(substring_words("사").is_empty());
+        // Latin words keep the three-character floor and are never cut.
+        assert_eq!(substring_words("deploy to"), vec!["deploy"]);
+    }
+
+    /// A Korean query word that is not a whole indexed word still finds its
+    /// memory when another query word matches elsewhere (#539).
+    #[test]
+    fn substring_fallback_is_fused_with_ranked_hits_for_korean() {
+        let s = store();
+        let list = add(&s, "ko-fixture", "사건 목록", None);
+        // "2023" alone fills any limit, as in a store of thousands.
+        for i in 0..60 {
+            add(&s, "notes", &format!("report {i} filed in 2023"), None);
+        }
+        let glued = add(&s, "ko-fixture", "사건은 2023년에 발생했습니다", None);
+
+        let mut req = request("사건 2023");
+        req.limit = 5;
+        let out = run(&s, None, &req).unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.memory.id.as_str()).collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert!(ids.contains(&glued.as_str()), "{ids:?}");
+        // A memory in both lists keeps its ranked hit, and comes once.
+        let both = out.hits.iter().find(|h| h.memory.id == list).unwrap();
+        assert!(both.fts_rank.is_some());
+        assert_eq!(ids.iter().filter(|id| **id == list.as_str()).count(), 1);
+        assert!(out.hits.iter().all(|h| h.score > 0.0));
+    }
+
+    /// The fused substring list searches only the Korean words: a Latin
+    /// word that the index matched is not searched again as a substring.
+    #[test]
+    fn korean_fusion_does_not_widen_latin_words() {
+        let s = store();
+        let exact = add(&s, "notes", "deploy checklist", None);
+        add(&s, "notes", "deployment broke", None);
+        add(&s, "ko-fixture", "회의는 내일입니다", None);
+
+        let out = run(&s, None, &request("deploy 사건")).unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.memory.id.as_str()).collect();
+        assert_eq!(ids, vec![exact.as_str()]);
+    }
+
+    /// Many Korean substring matches do not push the ranked hit out of
+    /// the limit: fusion interleaves the two lists.
+    #[test]
+    fn korean_substring_matches_do_not_crowd_out_ranked_hits() {
+        let s = store();
+        let ranked = add(&s, "notes", "budget plan for 2023", None);
+        for i in 0..30 {
+            add(
+                &s,
+                "ko-fixture",
+                &format!("사건은 {i}번째 기록입니다"),
+                None,
+            );
+        }
+
+        let mut req = request("사건 2023");
+        req.limit = 5;
+        let out = run(&s, None, &req).unwrap();
+        let ids: Vec<&str> = out.hits.iter().map(|h| h.memory.id.as_str()).collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert!(ids[..2].contains(&ranked.as_str()), "{ids:?}");
     }
 
     /// A whole-word match never goes through the fallback.

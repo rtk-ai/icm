@@ -57,6 +57,7 @@ pub struct Config {
     pub consolidate: ConsolidateConfig,
     pub mcp: McpConfig,
     pub web: WebConfig,
+    pub http: HttpConfig,
     pub cloud: CloudConfig,
     pub archive: ArchiveConfig,
 }
@@ -259,6 +260,29 @@ pub struct RecallConfig {
     pub server_limit: usize,
     /// How long the hook waits for the server, in milliseconds.
     pub server_timeout_ms: u64,
+    /// Rerank `icm recall` results with a `/v1/systemone` decision model.
+    /// `"jev"` / `"jev:<model>"`: TypeSafe's hosted Jev API (needs
+    /// `TYPESAFE_API_KEY`). `"laya"` / `"laya:<model>"`: a Laya server
+    /// (`laya-serve`), local by default. The query and the candidate
+    /// memories are sent to that server. Empty (default): off. The prompt
+    /// hook never reranks.
+    pub reranker: String,
+    /// Endpoint override. Empty: api.typesafe.ai for Jev,
+    /// `http://127.0.0.1:8000/v1/systemone` for Laya.
+    pub reranker_url: String,
+    /// Name of the environment variable holding the bearer key. Empty:
+    /// `TYPESAFE_API_KEY` for Jev, `LAYA_API_KEY` for Laya (optional there).
+    pub reranker_api_key_env: String,
+    /// How long `icm recall` waits for the reranker, in milliseconds. Past
+    /// it, or on any error, results keep their local order (with a warning).
+    pub reranker_timeout_ms: u64,
+    /// Prompts with fewer words get no recall ("ok", "oui", "go on"):
+    /// they carry nothing to search for. 0 recalls on every prompt. Each
+    /// Han, kana or Hangul character counts as one word.
+    pub min_prompt_words: usize,
+    /// Leave out the memories already injected earlier in the session: they
+    /// are still in the context, and each copy is reread on every later call.
+    pub skip_seen: bool,
 }
 
 /// Wake-up pack settings (SessionStart hook).
@@ -416,6 +440,89 @@ impl Default for WebConfig {
     }
 }
 
+/// `icm serve --http` settings.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// File holding the bearer token (first line), when neither `--token`
+    /// nor `$ICM_HTTP_TOKEN` gives one. Keeps it out of `ps` and history.
+    pub token_file: String,
+    /// Serve `POST /mcp` (all MCP tools). Off leaves only the REST routes.
+    pub mcp: bool,
+    /// A request (body read and handler included) answers 408 after this.
+    pub request_timeout_secs: u64,
+    /// A connection that has not sent its request headers by then is closed.
+    pub header_timeout_secs: u64,
+    /// Requests handled at once; more get 503 instead of queuing.
+    pub max_concurrent: usize,
+    /// Serve the Agent Memory Leaderboard API (`POST /aml/add`,
+    /// `POST /aml/search`), one database per `user_id` in `aml_dir`.
+    pub aml: bool,
+    /// Where the leaderboard databases go. Empty: `<data dir>/aml`.
+    pub aml_dir: String,
+    /// Most `user_id` databases `aml_dir` may hold; an `/aml/add` for a
+    /// new user past it gets 403, so a token holder cannot fill the disk.
+    pub aml_max_users: usize,
+    /// Largest `/aml/add` body, in MiB: a whole conversation goes in one
+    /// request, more than axum's 2 MB default.
+    pub aml_max_body_mb: usize,
+    pub tls: TlsConfig,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            token_file: String::new(),
+            mcp: true,
+            request_timeout_secs: 60,
+            header_timeout_secs: 10,
+            max_concurrent: 32,
+            aml: false,
+            aml_dir: String::new(),
+            aml_max_users: 10_000,
+            aml_max_body_mb: 16,
+            tls: TlsConfig::default(),
+        }
+    }
+}
+
+/// `[http.tls]`: serve `icm serve --http` over HTTPS (off by default).
+///
+/// The certificate comes from `cert` + `key` when both are set (a CA-issued
+/// or wildcard certificate); otherwise from `cert.pem` + `key.pem` in `dir`
+/// (default: `<data dir>/tls`), generated there self-signed for `names`
+/// the first time when `self_signed` is on.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    /// Serve HTTPS (`icm serve --http ... --tls` does the same).
+    pub enabled: bool,
+    /// PEM certificate chain.
+    pub cert: String,
+    /// PEM private key.
+    pub key: String,
+    /// Directory holding `cert.pem` and `key.pem`. Empty: `<data dir>/tls`.
+    pub dir: String,
+    /// Generate a self-signed certificate in `dir` when it holds none.
+    pub self_signed: bool,
+    /// Extra host names and IP addresses of the generated certificate
+    /// (`localhost`, `127.0.0.1` and `::1` are always in).
+    pub names: Vec<String>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cert: String::new(),
+            key: String::new(),
+            dir: String::new(),
+            self_signed: true,
+            names: Vec::new(),
+        }
+    }
+}
+
 /// RTK Cloud sync settings.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -493,6 +600,15 @@ impl Default for RecallConfig {
             // of 10 memories answered about 6 more than keyword recall of 5.
             server_limit: 10,
             server_timeout_ms: 800,
+            reranker: String::new(),
+            reranker_url: String::new(),
+            reranker_api_key_env: String::new(),
+            reranker_timeout_ms: 10_000,
+            // Measured over 30 days of sessions: 9% of the recalls answered a
+            // prompt of 3 words or fewer, 38% of the injected memories were
+            // already in the session, 75% of the recall tokens reread later.
+            min_prompt_words: 3,
+            skip_seen: true,
         }
     }
 }

@@ -231,6 +231,24 @@ max_concurrent = 32         # requests at once; more get 503
 
 One token gives full read and write access to the store, `/mcp` included: serve a dedicated database (`--db`) when the callers should not see your own memories. Over a non-loopback bind, `icm_learn` (it scans a server directory) is refused. Without a token, only a local `Host` (`localhost`, `127.0.0.1`, `[::1]`) is served, so a web page cannot reach the API through DNS rebinding. `POST /store` takes a `raw` excerpt of at most 64 KB, as `content`.
 
+### Agent Memory Leaderboard API
+
+`[http] aml = true` adds the two routes the [Agent Memory Leaderboard](https://agentmemories.ai) calls; the platform does the answering and scoring.
+
+```toml
+[http]
+aml = true
+aml_dir = "/srv/icm-aml"     # one database per user_id (default: <data dir>/aml)
+aml_max_users = 10000        # most user databases; a new user past it gets 403
+aml_max_body_mb = 16         # largest /aml/add body (a whole conversation in one request)
+request_timeout_secs = 1800  # the platform allows up to 30 minutes per request
+```
+
+- `POST /aml/add` `{request_id, messages: [{role, timestamp, content}], user_id, session_id}`: each message becomes one memory `[YYYY-MM-DD HH:MM] role: content`, dated by its timestamp (Unix milliseconds). Answers `{success, request_id, user_id, session_id}` once stored and searchable.
+- `POST /aml/search` `{query, options?, user_id, top_k}`: hybrid recall of that user's memories; multiple-choice `options` are ranked as extra queries and fused with the question. Answers `{data: [{id, content, score, created_at}]}`, at most `top_k` (100 max).
+
+`user_id` is the only isolation key: each one gets its own SQLite database in `aml_dir` (named by a hash of the id), so the server's own store is never read or written by these routes. They sit behind the same token, timeouts and limits as the rest of the API. A `user_id` is at most 256 bytes with no control characters; once `aml_dir` holds `aml_max_users` databases (earlier runs included), an `/aml/add` for a new user answers 403 until you raise the limit or clear the directory. `/aml/add` takes bodies up to `aml_max_body_mb` (axum's 2 MB default is too small for one long conversation); each request in flight may buffer that much, so keep `aml_max_body_mb` x `max_concurrent` within the server's memory. Every error on `/aml/*` is JSON, `{"success": false, "error": "..."}`; an internal error is logged on the server's stderr and answered as `internal error`.
+
 `/recall` takes `"read_only": true` to record no access and apply no decay (what the prompt hook sends: a recall nobody asked for must not count as a use).
 
 The embedding model is loaded once instead of on every CLI call, so any scripting language can hit semantic recall with plain `curl`. The UserPromptSubmit hook uses it when `[recall] server_url` points at it: with the model warm, its recall is hybrid instead of keywords only, and it falls back to its own keyword recall when the server does not answer within `server_timeout_ms`. On 100 questions over 14 real sessions, hybrid recall of 10 memories answered about 6 more than keyword recall of 5. Requires the `http-api` feature (enabled by default). Issue [#290](https://github.com/rtk-ai/icm/issues/290).
@@ -294,6 +312,10 @@ icm memoir add-concept -m "system-architecture" -n "auth-service" -d "..." -l "e
 icm facts set service:auth owner team-core
 icm memoir inspect -m "system-architecture" "auth-service"   # lists service:auth.owner = team-core
 
+# Recall with graph context: also prints the memoir concepts the query is
+# about, with their typed relations (MCP: "concepts": true on icm_memory_recall)
+icm recall "why is checkout slow" --concepts
+
 # Export graph (formats: json, dot, ascii, ai)
 icm memoir export -m "system-architecture" -f ascii   # Box-drawing with confidence bars
 icm memoir export -m "system-architecture" -f dot      # Graphviz DOT (color = confidence level)
@@ -302,6 +324,22 @@ icm memoir export -m "system-architecture" -f json     # Structured JSON with al
 
 # Generate SVG visualization
 icm memoir export -m "system-architecture" -f dot | dot -Tsvg > graph.svg
+```
+
+#### Ontology (optional schema per memoir)
+
+A memoir can declare which concept types exist and which relations may
+connect them, so every agent writing into it uses the same vocabulary. A
+concept's type is its `type:<name>` label. Once set, concepts and links that
+break the ontology are rejected; rows already in the memoir are listed, not
+deleted.
+
+```bash
+icm memoir ontology set -m ops --types service,incident,deploy --require-type \
+  --relations 'incident:caused_by:deploy,service:depends_on:service,*:related_to:*'
+icm memoir ontology show ops
+icm memoir ontology check ops     # exit 1 if existing rows break it
+icm memoir ontology clear ops     # back to free-form
 ```
 
 ### Transcripts (verbatim session replay)
@@ -372,6 +410,7 @@ memories and memoirs.
 | `icm_memoir_search` | Full-text search, optionally filtered by label |
 | `icm_memoir_search_all` | Search across all memoirs |
 | `icm_memoir_link` | Create typed relation between concepts |
+| `icm_memoir_set_ontology` | Declare allowed concept types and relations (or clear them) |
 | `icm_memoir_inspect` | Inspect concept and graph neighborhood (BFS) |
 | `icm_memoir_export` | Export graph (json, dot, ascii, ai) with confidence levels |
 
@@ -457,6 +496,20 @@ Recall fuses up to three ranked lists by reciprocal rank (RRF):
 - **Date window** — when the query names a period ("last week", "in March 2024")
 
 Project, topic and keyword filters apply before the cut. Without an embedding model recall is keyword-only; on LoCoMo that is as good as the hybrid (see [Benchmark comparison](../README.md#benchmark-comparison)).
+
+#### Optional reranking
+
+`icm recall` can rerank its results with a decision model over the `/v1/systemone` protocol: it fetches three times `limit` candidates, asks the model whether each one answers the query, keeps the best `limit`, then applies `--max-tokens`. Off by default; the prompt hook never reranks.
+
+```toml
+[recall]
+reranker = "laya"        # a Laya server (laya-serve), http://127.0.0.1:8000 by default
+# reranker = "jev"       # TypeSafe's hosted Jev API, needs TYPESAFE_API_KEY
+# reranker_url = "http://gpu-box:8000/v1/systemone"
+# reranker_timeout_ms = 10000
+```
+
+The query and the candidate memories are sent to that server. If it fails or times out, or Jev's key is not set, `icm recall` prints a warning and answers like a recall without reranking. A plain `http://` `reranker_url` to a host other than `localhost`, `127.0.0.1` or `::1` prints a warning: the key and the memories would travel unencrypted.
 
 Default model: `Qdrant/multilingual-e5-large-onnx` (1024d, 100+ languages). Configurable in your [config file](#configuration):
 
@@ -609,4 +662,4 @@ With the default configuration:
 - The first command that needs embeddings downloads the model from Hugging Face once (`--no-embeddings` or `[embeddings] enabled = false` skips it).
 - `[extraction.summarizer] provider = "auto"`: when the hook is fired by Claude Code, Codex or Gemini CLI and that tool is installed, captured tool output is handed to it (`claude -p`, `codex exec`, `gemini -p`), so it goes to the vendor that agent already talks to. Under any other agent, or from a terminal, `auto` stays local and extracts with the embedding model. `provider = "none"` keeps every agent local.
 
-Off unless you turn them on: `[extraction.conversation]` (sends conversation excerpts to the extraction provider), `[consolidate.summarizer]` (default `none`), the API-key providers `anthropic` / `openai` / `google` (only when named in the config or a flag, never picked by `auto`), and `[cloud]` sync.
+Off unless you turn them on: `[recall] reranker` (sends the query and the candidate memories of `icm recall` to Jev or to a Laya server), `[extraction.conversation]` (sends conversation excerpts to the extraction provider), `[consolidate.summarizer]` (default `none`), the API-key providers `anthropic` / `openai` / `google` (only when named in the config or a flag, never picked by `auto`), and `[cloud]` sync.

@@ -14,6 +14,7 @@ compile_error!(
 
 pub mod auto_link;
 pub mod budget;
+pub mod concept_context;
 pub mod context_snapshot;
 pub mod embedder;
 pub mod embedding_policy;
@@ -41,6 +42,7 @@ pub const DEFAULT_EMBEDDING_DIMS: usize = 384;
 
 pub use auto_link::{AutoLinkOptions, add_backrefs, auto_link_memory};
 pub use budget::{BudgetSelection, ITEM_OVERHEAD_TOKENS, estimate_tokens, select_within_budget};
+pub use concept_context::{ConceptContext, concept_context, format_concept_context};
 pub use context_snapshot::{
     ContextSnapshot, ContextSnapshotOptions, SNAPSHOT_HEADER, SnapshotFormat, SnapshotSection,
     build_context_snapshot, build_context_snapshot_from_memories,
@@ -55,7 +57,10 @@ pub use fastembed_embedder::{DEFAULT_MODEL as DEFAULT_EMBEDDING_MODEL, FastEmbed
 pub use feedback::{Feedback, FeedbackStats};
 pub use feedback_store::FeedbackStore;
 pub use fusion::{FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance, rrf_fuse};
-pub use memoir::{Concept, ConceptLink, ENTITY_NAMESPACE, Label, Memoir, MemoirStats, Relation};
+pub use memoir::{
+    Concept, ConceptLink, ENTITY_NAMESPACE, Label, Memoir, MemoirStats, Ontology, Relation,
+    RelationRule, TYPE_NAMESPACE, concept_type, ontology_violations,
+};
 pub use memoir_store::MemoirStore;
 pub use memory::{
     Importance, Memory, MemorySource, PatternCluster, Scope, StoreStats, TopicHealth,

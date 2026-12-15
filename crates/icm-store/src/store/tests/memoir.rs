@@ -61,6 +61,36 @@ fn test_concept_crud() {
     assert!(store.get_concept(&c_id).unwrap().is_none());
 }
 
+/// `rank_concepts` ORs query words: a stop word shared with an unrelated
+/// definition ("the") must not pull that concept in.
+#[test]
+fn test_rank_concepts_ignores_stop_words() {
+    let store = test_store();
+    let m_id = store.create_memoir(make_memoir("ops")).unwrap();
+    store
+        .add_concept(make_concept(
+            &m_id,
+            "checkout-api",
+            "Payment checkout service",
+        ))
+        .unwrap();
+    store
+        .add_concept(make_concept(
+            &m_id,
+            "redis",
+            "The session cache is the hot path",
+        ))
+        .unwrap();
+
+    let hits = store
+        .rank_concepts("what is the checkout flow", 10)
+        .unwrap();
+    let names: Vec<&str> = hits.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["checkout-api"]);
+
+    assert!(store.rank_concepts("what is the", 10).unwrap().is_empty());
+}
+
 #[test]
 fn test_concept_unique_within_memoir() {
     let store = test_store();
@@ -478,4 +508,114 @@ fn invalidated_link_is_kept_as_history_but_ignored() {
             .add_link(ConceptLink::new(a.clone(), b.clone(), Relation::DependsOn))
             .is_err()
     );
+}
+
+fn typed(memoir_id: &str, name: &str, ty: &str) -> Concept {
+    let mut c = Concept::new(memoir_id.into(), name.into(), format!("{name} def"));
+    c.labels.push(Label::new(icm_core::TYPE_NAMESPACE, ty));
+    c
+}
+
+fn ops_ontology() -> icm_core::Ontology {
+    icm_core::Ontology {
+        types: vec!["incident".into(), "deploy".into()],
+        require_type: true,
+        relations: vec!["incident:caused_by:deploy".parse().unwrap()],
+    }
+}
+
+#[test]
+fn ontology_round_trips_and_clears() {
+    let store = test_store();
+    let mut m = make_memoir("ops");
+    m.ontology = Some(ops_ontology());
+    let id = store.create_memoir(m).unwrap();
+    let mut got = store.get_memoir(&id).unwrap().unwrap();
+    assert_eq!(got.ontology, Some(ops_ontology()));
+
+    got.ontology = None;
+    store.update_memoir(&got).unwrap();
+    assert!(store.get_memoir(&id).unwrap().unwrap().ontology.is_none());
+}
+
+#[test]
+fn ontology_rejects_bad_concepts_and_links() {
+    let store = test_store();
+    let mut m = make_memoir("ops");
+    m.ontology = Some(ops_ontology());
+    let mid = store.create_memoir(m).unwrap();
+
+    let untyped = Concept::new(mid.clone(), "x".into(), "d".into());
+    assert!(matches!(
+        store.add_concept(untyped),
+        Err(IcmError::InvalidInput(_))
+    ));
+    assert!(store.add_concept(typed(&mid, "y", "service")).is_err());
+
+    let inc = store
+        .add_concept(typed(&mid, "outage", "incident"))
+        .unwrap();
+    let dep = store.add_concept(typed(&mid, "v42", "deploy")).unwrap();
+    store
+        .add_link(ConceptLink::new(
+            inc.clone(),
+            dep.clone(),
+            Relation::CausedBy,
+        ))
+        .unwrap();
+    // Reverse direction and undeclared relation are refused.
+    assert!(
+        store
+            .add_link(ConceptLink::new(
+                dep.clone(),
+                inc.clone(),
+                Relation::CausedBy
+            ))
+            .is_err()
+    );
+    assert!(
+        store
+            .add_link(ConceptLink::new(inc.clone(), dep.clone(), Relation::PartOf))
+            .is_err()
+    );
+
+    // Retyping an existing concept outside the ontology is refused too.
+    let mut c = store.get_concept(&inc).unwrap().unwrap();
+    c.labels = vec![Label::new(icm_core::TYPE_NAMESPACE, "nope")];
+    assert!(store.update_concept(&c).is_err());
+}
+
+#[test]
+fn memoir_without_ontology_stays_free_form() {
+    let store = test_store();
+    let mid = store.create_memoir(make_memoir("free")).unwrap();
+    let a = store
+        .add_concept(Concept::new(mid.clone(), "a".into(), "d".into()))
+        .unwrap();
+    let b = store.add_concept(typed(&mid, "b", "anything")).unwrap();
+    store
+        .add_link(ConceptLink::new(a, b, Relation::PartOf))
+        .unwrap();
+}
+
+#[test]
+fn corrupt_ontology_json_is_an_error_not_free_form() {
+    let store = test_store();
+    let mut m = make_memoir("ops");
+    m.ontology = Some(ops_ontology());
+    let mid = store.create_memoir(m).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE memoirs SET ontology = '{not json' WHERE id = ?1",
+            [&mid],
+        )
+        .unwrap();
+
+    let err = store.get_memoir(&mid).unwrap_err().to_string();
+    assert!(err.contains("corrupt ontology"), "{err}");
+    // Enforcement fails closed: the untyped concept is not accepted.
+    let untyped = Concept::new(mid.clone(), "x".into(), "d".into());
+    assert!(store.add_concept(untyped).is_err());
+    assert!(store.list_concepts(&mid).unwrap().is_empty());
 }

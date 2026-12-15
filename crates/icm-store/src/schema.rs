@@ -121,7 +121,7 @@ fn init_db(conn: &Connection) -> Result<(), IcmError> {
 /// the migrations, so a step added without a bump never reaches existing
 /// databases. `schema_fingerprint_is_paired_with_schema_version` fails
 /// when the schema objects change and this constant does not.
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 /// True when the database already carries the schema this binary would
 /// produce, so the migrations can be skipped. Reads only.
@@ -143,6 +143,11 @@ fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .ok();
     if version != Some(SCHEMA_VERSION) {
+        return false;
+    }
+    // Version 2 was also used by the link-provenance migration: a database
+    // stamped by that binary lacks this column and must still migrate.
+    if !column_exists(conn, "memoirs", "ontology") {
         return false;
     }
     let stored_dims: Option<usize> = conn
@@ -329,7 +334,8 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
             description TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            consolidation_threshold INTEGER NOT NULL DEFAULT 50
+            consolidation_threshold INTEGER NOT NULL DEFAULT 50,
+            ontology TEXT -- JSON Ontology, NULL = free-form memoir
         );
 
         CREATE TABLE IF NOT EXISTS concepts (
@@ -823,6 +829,8 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
         "ALTER TABLE concept_links ADD COLUMN invalidated_at TEXT",
     )?;
     migrate_concept_links_history(conn)?;
+    // Migration: per-memoir ontology (NULL keeps a memoir free-form).
+    add_column_if_missing(conn, "ALTER TABLE memoirs ADD COLUMN ontology TEXT")?;
 
     // Migration: scope FTS UPDATE trigger to indexed columns only (fixes #44).
     // The old trigger fired on ANY update (including update_access, apply_decay)
@@ -1657,10 +1665,7 @@ mod tests {
         ensure_vec_init();
         let conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
-        let expected = (
-            2,
-            "6b3f4b0d0301ce31c6c1b1fc9259bda0f2ea1c0f279a98a97c52f4c46d1eca2f",
-        );
+        let expected = (3, "d9b7101217ca5344cc92b477cbe721bb32b7e19c25983a4030c5ddc3241d5660");
         assert_eq!(
             (SCHEMA_VERSION, schema_fingerprint(&conn).as_str()),
             expected,
@@ -1784,6 +1789,24 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM concept_links", [], |row| row.get(0))
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    /// `SCHEMA_VERSION` 2 was also claimed by the link-provenance
+    /// migration, developed in parallel. A database stamped 2 by that
+    /// binary has no `memoirs.ontology`; it must not be treated as current.
+    #[test]
+    fn version_stamp_without_ontology_column_still_migrates() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE memoirs DROP COLUMN ontology;")
+            .unwrap();
+        assert!(!schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+
+        init_db(&conn).unwrap();
+
+        assert!(column_exists(&conn, "memoirs", "ontology"));
+        assert!(schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
     }
 
     /// The reported failure: with several agent sessions on one database,

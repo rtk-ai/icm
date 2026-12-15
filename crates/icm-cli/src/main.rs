@@ -13416,8 +13416,14 @@ fn cmd_memoir_distill(store: &Store, from_topic: &str, into_name: &str) -> Resul
 /// through its `entity:` labels or its name. Silent when there are none or
 /// when the backend has no facts layer.
 fn print_concept_facts(store: &Store, concept: &Concept) {
-    let Ok(facts) = icm_core::concept_facts(store, concept) else {
-        return;
+    let facts = match icm_core::concept_facts(store, concept) {
+        Ok(facts) => facts,
+        // A backend without a facts layer: nothing to show, nothing wrong.
+        Err(icm_core::IcmError::Unsupported(_)) => return,
+        Err(e) => {
+            tracing::warn!(concept = %concept.name, error = %e, "memoir inspect: facts lookup failed");
+            return;
+        }
     };
     if facts.is_empty() {
         return;

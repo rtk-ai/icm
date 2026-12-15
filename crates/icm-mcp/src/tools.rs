@@ -2834,9 +2834,16 @@ fn tool_memoir_inspect(store: &Store, args: &Value) -> ToolResult {
         output.push_str(&format!("  labels: {labels_str}\n"));
     }
 
-    if let Ok(facts) = icm_core::concept_facts(store, &concept)
-        && !facts.is_empty()
-    {
+    let facts = match icm_core::concept_facts(store, &concept) {
+        Ok(facts) => facts,
+        // A backend without a facts layer: the inspect stands alone.
+        Err(icm_core::IcmError::Unsupported(_)) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(concept = %concept.name, error = %e, "memoir inspect: facts lookup failed");
+            Vec::new()
+        }
+    };
+    if !facts.is_empty() {
         output.push_str("  facts:\n");
         for f in &facts {
             output.push_str(&format!(

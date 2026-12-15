@@ -40,15 +40,74 @@ pub trait FactsStore {
     fn facts_stats(&self) -> IcmResult<FactsStats>;
 }
 
+/// Most facts [`concept_facts`] returns for one concept, all entities
+/// together. `list_facts` has no LIMIT of its own, so the cap is applied
+/// here and keeps `memoir inspect` output bounded.
+pub const MAX_CONCEPT_FACTS: usize = 50;
+
 /// Active facts of every entity a concept stands for (see
-/// [`crate::Concept::fact_entities`]), grouped in that order, keys sorted.
+/// [`crate::Concept::fact_entities`]), grouped in that order, keys sorted,
+/// at most [`MAX_CONCEPT_FACTS`].
 pub fn concept_facts<S: FactsStore + ?Sized>(
     store: &S,
     concept: &crate::Concept,
 ) -> IcmResult<Vec<Fact>> {
     let mut out = Vec::new();
     for entity in concept.fact_entities() {
+        if out.len() >= MAX_CONCEPT_FACTS {
+            break;
+        }
         out.extend(store.list_facts(&entity, None)?);
     }
+    out.truncate(MAX_CONCEPT_FACTS);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In-memory stub: every entity has `n` facts.
+    struct ManyFacts(usize);
+
+    impl FactsStore for ManyFacts {
+        fn set_fact(&self, _: &str, _: &str, _: &str, _: &str) -> IcmResult<String> {
+            Ok(String::new())
+        }
+        fn get_fact(&self, _: &str, _: &str) -> IcmResult<Option<Fact>> {
+            Ok(None)
+        }
+        fn list_facts(&self, entity: &str, _: Option<&str>) -> IcmResult<Vec<Fact>> {
+            Ok((0..self.0)
+                .map(|i| Fact {
+                    id: format!("{entity}-{i}"),
+                    entity: entity.to_string(),
+                    key: format!("k{i}"),
+                    value: "v".into(),
+                    source: "test".into(),
+                    created_at: chrono::Utc::now(),
+                    superseded_at: None,
+                })
+                .collect())
+        }
+        fn history(&self, _: &str, _: &str) -> IcmResult<Vec<Fact>> {
+            Ok(vec![])
+        }
+        fn forget_fact(&self, _: &str, _: &str) -> IcmResult<usize> {
+            Ok(0)
+        }
+        fn facts_stats(&self) -> IcmResult<FactsStats> {
+            Err(crate::IcmError::Unsupported("stub".into()))
+        }
+    }
+
+    #[test]
+    fn concept_facts_are_capped() {
+        let mut c = crate::Concept::new("m".into(), "api".into(), "d".into());
+        c.labels.push(crate::Label::new("entity", "service:api"));
+        let facts = concept_facts(&ManyFacts(40), &c).unwrap();
+        assert_eq!(facts.len(), MAX_CONCEPT_FACTS);
+        assert_eq!(facts[0].entity, "service:api");
+        assert_eq!(concept_facts(&ManyFacts(3), &c).unwrap().len(), 6);
+    }
 }

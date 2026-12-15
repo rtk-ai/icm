@@ -8,17 +8,45 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 fn row_to_memoir(row: &rusqlite::Row) -> rusqlite::Result<Memoir> {
+    let id: String = row.get(0)?;
+    // A corrupt ontology is an error, never a silent fallback to the
+    // free-form mode: that would quietly drop every constraint the memoir
+    // declared.
+    let ontology = match row.get::<_, Option<String>>(6)? {
+        None => None,
+        Some(json) => Some(serde_json::from_str(&json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                format!(
+                    "memoir {id} has a corrupt ontology ({e}); reset it with \
+                     `UPDATE memoirs SET ontology = NULL WHERE id = '{id}'`"
+                )
+                .into(),
+            )
+        })?),
+    };
     Ok(Memoir {
-        id: row.get(0)?,
+        id,
         name: row.get(1)?,
         description: row.get(2)?,
         created_at: parse_dt(&row.get::<_, String>(3)?),
         updated_at: parse_dt(&row.get::<_, String>(4)?),
         consolidation_threshold: row.get::<_, u32>(5)?,
+        ontology,
     })
 }
 
-const MEMOIR_COLS: &str = "id, name, description, created_at, updated_at, consolidation_threshold";
+const MEMOIR_COLS: &str =
+    "id, name, description, created_at, updated_at, consolidation_threshold, ontology";
+
+/// JSON column value for a memoir's ontology; an empty one is stored as NULL.
+fn ontology_json(memoir: &Memoir) -> IcmResult<Option<String>> {
+    match &memoir.ontology {
+        Some(o) if !o.is_empty() => Ok(Some(serde_json::to_string(o)?)),
+        _ => Ok(None),
+    }
+}
 
 fn row_to_concept(row: &rusqlite::Row) -> rusqlite::Result<Concept> {
     let labels_json: String = row.get(4)?;
@@ -55,10 +83,53 @@ fn row_to_link(row: &rusqlite::Row) -> rusqlite::Result<ConceptLink> {
         relation,
         weight: row.get(4)?,
         created_at: parse_dt(&row.get::<_, String>(5)?),
+        source: row.get(6)?,
+        invalidated_at: row.get::<_, Option<String>>(7)?.map(|s| parse_dt(&s)),
     })
 }
 
-const LINK_COLS: &str = "id, source_id, target_id, relation, weight, created_at";
+/// Most recent rows returned by `get_link_history` (still oldest first).
+const LINK_HISTORY_LIMIT: usize = 1000;
+
+const LINK_COLS: &str =
+    "id, source_id, target_id, relation, weight, created_at, source, invalidated_at";
+
+// Ontology enforcement
+
+impl SqliteStore {
+    /// Rejects a concept whose `type:` labels break its memoir's ontology.
+    /// A memoir without ontology (or a missing memoir, which the foreign key
+    /// reports on insert) accepts anything.
+    fn check_concept_ontology(&self, concept: &Concept) -> IcmResult<()> {
+        let Some(ontology) = self
+            .get_memoir(&concept.memoir_id)?
+            .and_then(|m| m.ontology)
+        else {
+            return Ok(());
+        };
+        ontology
+            .validate_concept(concept)
+            .map_err(IcmError::InvalidInput)
+    }
+
+    /// Rejects a link whose relation and endpoint types match no rule of the
+    /// source concept's memoir ontology.
+    fn check_link_ontology(&self, link: &ConceptLink) -> IcmResult<()> {
+        let (Some(source), Some(target)) = (
+            self.get_concept(&link.source_id)?,
+            self.get_concept(&link.target_id)?,
+        ) else {
+            // Unknown endpoints are reported by the foreign keys on insert.
+            return Ok(());
+        };
+        let Some(ontology) = self.get_memoir(&source.memoir_id)?.and_then(|m| m.ontology) else {
+            return Ok(());
+        };
+        ontology
+            .validate_link(link.relation, &source, &target)
+            .map_err(IcmError::InvalidInput)
+    }
+}
 
 // MemoirStore impl
 
@@ -68,8 +139,9 @@ impl MemoirStore for SqliteStore {
     fn create_memoir(&self, memoir: Memoir) -> IcmResult<String> {
         self.conn
             .execute(
-                "INSERT INTO memoirs (id, name, description, created_at, updated_at, consolidation_threshold)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO memoirs (id, name, description, created_at, updated_at,
+                 consolidation_threshold, ontology)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     memoir.id,
                     memoir.name,
@@ -77,6 +149,7 @@ impl MemoirStore for SqliteStore {
                     memoir.created_at.to_rfc3339(),
                     memoir.updated_at.to_rfc3339(),
                     memoir.consolidation_threshold,
+                    ontology_json(&memoir)?,
                 ],
             )
             .map_err(db_err)?;
@@ -108,13 +181,14 @@ impl MemoirStore for SqliteStore {
             .conn
             .execute(
                 "UPDATE memoirs SET name = ?2, description = ?3, updated_at = ?4,
-                 consolidation_threshold = ?5 WHERE id = ?1",
+                 consolidation_threshold = ?5, ontology = ?6 WHERE id = ?1",
                 params![
                     memoir.id,
                     memoir.name,
                     memoir.description,
                     memoir.updated_at.to_rfc3339(),
                     memoir.consolidation_threshold,
+                    ontology_json(memoir)?,
                 ],
             )
             .map_err(db_err)?;
@@ -153,6 +227,7 @@ impl MemoirStore for SqliteStore {
     // Concept CRUD
 
     fn add_concept(&self, concept: Concept) -> IcmResult<String> {
+        self.check_concept_ontology(&concept)?;
         let labels_json = serde_json::to_string(&concept.labels)?;
         let source_ids_json = serde_json::to_string(&concept.source_memory_ids)?;
 
@@ -201,6 +276,7 @@ impl MemoirStore for SqliteStore {
     }
 
     fn update_concept(&self, concept: &Concept) -> IcmResult<()> {
+        self.check_concept_ontology(concept)?;
         let labels_json = serde_json::to_string(&concept.labels)?;
         let source_ids_json = serde_json::to_string(&concept.source_memory_ids)?;
 
@@ -284,6 +360,30 @@ impl MemoirStore for SqliteStore {
             .query_map(params![memoir_id, sanitized, limit as i64], row_to_concept)
             .map_err(db_err)?;
 
+        collect_rows(rows)
+    }
+
+    fn rank_concepts(&self, query: &str, limit: usize) -> IcmResult<Vec<Concept>> {
+        // Stop words dropped: with OR, "what is the" would match everything.
+        let any = sanitize_fts_query_content_any(query);
+        if any.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cols = CONCEPT_COLS
+            .split(", ")
+            .map(|c| format!("c.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols} FROM concepts_fts f JOIN concepts c ON c.rowid = f.rowid
+             WHERE concepts_fts MATCH ?1
+             ORDER BY bm25(concepts_fts), c.confidence DESC
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![any, limit as i64], row_to_concept)
+            .map_err(db_err)?;
         collect_rows(rows)
     }
 
@@ -395,16 +495,21 @@ impl MemoirStore for SqliteStore {
         // The BFS is bounded by the number of links currently in the
         // memoir, so worst-case it touches every link once. For typical
         // memoirs (<10k links) this is sub-millisecond.
+        self.check_link_ontology(&link)?;
         if self.would_create_cycle(&link.source_id, &link.target_id)? {
             return Err(IcmError::InvalidInput(format!(
                 "concept link rejected: {} → {} would create a cycle in the graph",
                 link.source_id, link.target_id
             )));
         }
+        // Re-asserting an invalidated edge inserts a new row: the old one
+        // stays as history. Only one ACTIVE row per (source, target,
+        // relation) is allowed (partial unique index idx_concept_links_active).
         self.conn
             .execute(
-                "INSERT INTO concept_links (id, source_id, target_id, relation, weight, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO concept_links (id, source_id, target_id, relation, weight, created_at,
+                 source, invalidated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
                 params![
                     link.id,
                     link.source_id,
@@ -412,6 +517,7 @@ impl MemoirStore for SqliteStore {
                     link.relation.to_string(),
                     link.weight,
                     link.created_at.to_rfc3339(),
+                    link.source,
                 ],
             )
             .map_err(db_err)?;
@@ -422,7 +528,7 @@ impl MemoirStore for SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {LINK_COLS} FROM concept_links WHERE source_id = ?1"
+                "SELECT {LINK_COLS} FROM concept_links WHERE source_id = ?1 AND invalidated_at IS NULL"
             ))
             .map_err(db_err)?;
 
@@ -437,7 +543,7 @@ impl MemoirStore for SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {LINK_COLS} FROM concept_links WHERE target_id = ?1"
+                "SELECT {LINK_COLS} FROM concept_links WHERE target_id = ?1 AND invalidated_at IS NULL"
             ))
             .map_err(db_err)?;
 
@@ -460,6 +566,52 @@ impl MemoirStore for SqliteStore {
         Ok(())
     }
 
+    fn invalidate_link(&self, id: &str) -> IcmResult<()> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE concept_links SET invalidated_at = ?2
+                 WHERE id = ?1 AND invalidated_at IS NULL",
+                params![id, Utc::now().to_rfc3339()],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM concept_links WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Err(IcmError::InvalidInput(format!(
+                    "link {id} is already invalidated"
+                )));
+            }
+            return Err(IcmError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn get_link_history(&self, concept_id: &str) -> IcmResult<Vec<ConceptLink>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT * FROM (
+                    SELECT {LINK_COLS} FROM concept_links
+                    WHERE source_id = ?1 OR target_id = ?1
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT {LINK_HISTORY_LIMIT}
+                 ) ORDER BY created_at"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![concept_id], row_to_link)
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
     fn get_neighbors(
         &self,
         concept_id: &str,
@@ -469,9 +621,9 @@ impl MemoirStore for SqliteStore {
 
         let base = format!(
             "SELECT {CONCEPT_COLS} FROM concepts WHERE id IN (
-                SELECT target_id FROM concept_links WHERE source_id = ?1 {{filter}}
+                SELECT target_id FROM concept_links WHERE source_id = ?1 AND invalidated_at IS NULL {{filter}}
                 UNION
-                SELECT source_id FROM concept_links WHERE target_id = ?1 {{filter}}
+                SELECT source_id FROM concept_links WHERE target_id = ?1 AND invalidated_at IS NULL {{filter}}
             )"
         );
 
@@ -567,7 +719,8 @@ impl MemoirStore for SqliteStore {
             .conn
             .query_row(
                 "SELECT COUNT(*) FROM concept_links
-                 WHERE source_id IN (SELECT id FROM concepts WHERE memoir_id = ?1)",
+                 WHERE source_id IN (SELECT id FROM concepts WHERE memoir_id = ?1)
+                   AND invalidated_at IS NULL",
                 params![memoir_id],
                 |row| row.get(0),
             )
@@ -619,6 +772,7 @@ impl MemoirStore for SqliteStore {
             .prepare(&format!(
                 "SELECT {LINK_COLS} FROM concept_links
                  WHERE source_id IN (SELECT id FROM concepts WHERE memoir_id = ?1)
+                   AND invalidated_at IS NULL
                  LIMIT 5000"
             ))
             .map_err(db_err)?;

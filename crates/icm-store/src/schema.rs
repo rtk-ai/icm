@@ -121,7 +121,7 @@ fn init_db(conn: &Connection) -> Result<(), IcmError> {
 /// the migrations, so a step added without a bump never reaches existing
 /// databases. `schema_fingerprint_is_paired_with_schema_version` fails
 /// when the schema objects change and this constant does not.
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 /// True when the database already carries the schema this binary would
 /// produce, so the migrations can be skipped. Reads only.
@@ -177,6 +177,12 @@ fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
             _ => return false,
         }
     }
+    // Version 2 was also used by the memoir-ontology migration: a database
+    // stamped by that binary lacks the link history columns and index and
+    // must still migrate.
+    if !column_exists(conn, "concept_links", "invalidated_at") || !link_history_index_exists(conn) {
+        return false;
+    }
     let dim_bytes = (stored_dims * 4) as i64;
     let drifted: Option<bool> = conn
         .query_row(
@@ -207,6 +213,81 @@ pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(),
     migrate_schema(conn, embedding_dims)?;
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(db_err)
+}
+
+/// Name of the partial unique index that allows one active link per
+/// `(source_id, target_id, relation)` while keeping invalidated rows.
+const LINK_ACTIVE_INDEX: &str = "idx_concept_links_active";
+
+fn link_history_index_exists(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        [LINK_ACTIVE_INDEX],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Link history: an invalidated link stays as a row and re-asserting the
+/// same edge inserts a new one. Databases created before this carry a
+/// table-level `UNIQUE(source_id, target_id, relation)` that forbids the
+/// second row and that SQLite cannot drop, so the table is rebuilt without
+/// it (rows, ids and dates kept), then the uniqueness is restored on
+/// active rows only. Idempotent: it checks the table's SQL, not the
+/// schema version, and runs under the write lock so two processes
+/// opening the same database do not both rebuild.
+fn migrate_concept_links_history(conn: &Connection) -> Result<(), IcmError> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let result: Result<(), IcmError> = (|| {
+        let table_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'concept_links'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        let compact: String = table_sql.split_whitespace().collect();
+        if compact.contains("UNIQUE(source_id,target_id,relation)") {
+            conn.execute_batch(
+                "
+                CREATE TABLE concept_links_rebuild (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+                    target_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+                    relation TEXT NOT NULL,
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    created_at TEXT NOT NULL,
+                    source TEXT,
+                    invalidated_at TEXT,
+                    CHECK(source_id != target_id)
+                );
+                INSERT INTO concept_links_rebuild
+                    (id, source_id, target_id, relation, weight, created_at, source, invalidated_at)
+                    SELECT id, source_id, target_id, relation, weight, created_at, source,
+                           invalidated_at
+                    FROM concept_links;
+                DROP TABLE concept_links;
+                ALTER TABLE concept_links_rebuild RENAME TO concept_links;
+                CREATE INDEX IF NOT EXISTS idx_concept_links_source ON concept_links(source_id);
+                CREATE INDEX IF NOT EXISTS idx_concept_links_target ON concept_links(target_id);
+                ",
+            )
+            .map_err(db_err)?;
+        }
+        conn.execute_batch(&format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {LINK_ACTIVE_INDEX}
+                ON concept_links(source_id, target_id, relation)
+                WHERE invalidated_at IS NULL;"
+        ))
+        .map_err(db_err)
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
@@ -282,7 +363,11 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
             relation TEXT NOT NULL,
             weight REAL NOT NULL DEFAULT 1.0,
             created_at TEXT NOT NULL,
-            UNIQUE(source_id, target_id, relation),
+            source TEXT,          -- provenance (user, session:<id>, memory:<id>, ...)
+            invalidated_at TEXT,  -- NULL while the link holds
+            -- At most one ACTIVE row per (source_id, target_id, relation):
+            -- enforced by the partial index idx_concept_links_active, so
+            -- invalidated rows stay as history next to a re-asserted link.
             CHECK(source_id != target_id)
         );
 
@@ -737,6 +822,13 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
         add_column_if_missing(conn, "ALTER TABLE memories ADD COLUMN embedding BLOB")?;
     }
 
+    // Migration: provenance and invalidation on concept links.
+    add_column_if_missing(conn, "ALTER TABLE concept_links ADD COLUMN source TEXT")?;
+    add_column_if_missing(
+        conn,
+        "ALTER TABLE concept_links ADD COLUMN invalidated_at TEXT",
+    )?;
+    migrate_concept_links_history(conn)?;
     // Migration: per-memoir ontology (NULL keeps a memoir free-form).
     add_column_if_missing(conn, "ALTER TABLE memoirs ADD COLUMN ontology TEXT")?;
 
@@ -1574,8 +1666,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
         let expected = (
-            2,
-            "cdf0cba2cc666acb164671e5d7d2bf83492c2f77c62e732c61780c4df5ba75e1",
+            3,
+            "d9b7101217ca5344cc92b477cbe721bb32b7e19c25983a4030c5ddc3241d5660",
         );
         assert_eq!(
             (SCHEMA_VERSION, schema_fingerprint(&conn).as_str()),
@@ -1635,6 +1727,71 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// `SCHEMA_VERSION` 2 was also claimed by the memoir-ontology
+    /// migration, developed in parallel. A database stamped 2 by that
+    /// binary has the old `concept_links` (table-level UNIQUE, no history
+    /// columns); it must not be treated as current, and the migration must
+    /// rebuild the table without losing rows.
+    #[test]
+    fn version_stamp_with_old_concept_links_still_migrates() {
+        ensure_vec_init();
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO memoirs (id, name, created_at, updated_at) VALUES ('m', 'm', 't', 't');
+             INSERT INTO concepts (id, memoir_id, name, definition, created_at, updated_at)
+                 VALUES ('a', 'm', 'a', 'd', 't', 't'), ('b', 'm', 'b', 'd', 't', 't');
+             DROP INDEX idx_concept_links_active;
+             DROP TABLE concept_links;
+             CREATE TABLE concept_links (
+                 id TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+                 target_id TEXT NOT NULL REFERENCES concepts(id) ON DELETE CASCADE,
+                 relation TEXT NOT NULL,
+                 weight REAL NOT NULL DEFAULT 1.0,
+                 created_at TEXT NOT NULL,
+                 UNIQUE(source_id, target_id, relation),
+                 CHECK(source_id != target_id)
+             );
+             INSERT INTO concept_links (id, source_id, target_id, relation, created_at)
+                 VALUES ('l1', 'a', 'b', 'depends_on', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert!(!schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+
+        init_db(&conn).unwrap();
+
+        assert!(column_exists(&conn, "concept_links", "source"));
+        assert!(column_exists(&conn, "concept_links", "invalidated_at"));
+        assert!(link_history_index_exists(&conn));
+        assert!(schema_is_current(&conn, icm_core::DEFAULT_EMBEDDING_DIMS));
+        let kept: String = conn
+            .query_row("SELECT id FROM concept_links", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "l1");
+        // History is now allowed: invalidate, then re-assert the same edge.
+        conn.execute_batch(
+            "UPDATE concept_links SET invalidated_at = 't' WHERE id = 'l1';
+             INSERT INTO concept_links (id, source_id, target_id, relation, created_at)
+                 VALUES ('l2', 'a', 'b', 'depends_on', 't2');",
+        )
+        .unwrap();
+        // ...but two active rows for one edge are still refused.
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO concept_links (id, source_id, target_id, relation, created_at)
+                     VALUES ('l3', 'a', 'b', 'depends_on', 't3');"
+            )
+            .is_err()
+        );
+        // Re-running the migration is a no-op.
+        migrate_concept_links_history(&conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM concept_links", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
     }
 
     /// `SCHEMA_VERSION` 2 was also claimed by the link-provenance

@@ -58,6 +58,27 @@ pub trait MemoirStore {
     fn get_links_from(&self, concept_id: &str) -> IcmResult<Vec<ConceptLink>>;
     fn get_links_to(&self, concept_id: &str) -> IcmResult<Vec<ConceptLink>>;
     fn delete_link(&self, id: &str) -> IcmResult<()>;
+
+    /// Marks a link as no longer true without deleting it, so the graph
+    /// keeps the history ("A depended on B until <date>"). Re-adding the
+    /// same `(source, target, relation)` later creates a new active link;
+    /// the invalidated one stays in the history. Invalidating a link that
+    /// is already invalidated is an `InvalidInput` error.
+    fn invalidate_link(&self, id: &str) -> IcmResult<()> {
+        let _ = id;
+        Err(crate::IcmError::Unsupported(
+            "memoir.invalidate_link".to_string(),
+        ))
+    }
+
+    /// Every link touching a concept, invalidated ones included, oldest
+    /// first. Backends may cap it to the most recent rows (SQLite: 1000).
+    fn get_link_history(&self, concept_id: &str) -> IcmResult<Vec<ConceptLink>> {
+        let _ = concept_id;
+        Err(crate::IcmError::Unsupported(
+            "memoir.get_link_history".to_string(),
+        ))
+    }
     fn get_neighbors(
         &self,
         concept_id: &str,
@@ -70,6 +91,7 @@ pub trait MemoirStore {
     ) -> IcmResult<(Vec<Concept>, Vec<ConceptLink>)>;
 
     /// Get all links for concepts belonging to a memoir (batch, avoids N+1).
+    /// Active links only: invalidated ones are read with `get_link_history`.
     fn get_links_for_memoir(&self, memoir_id: &str) -> IcmResult<Vec<ConceptLink>>;
 
     // --- Stats ---

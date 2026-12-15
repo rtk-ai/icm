@@ -306,6 +306,13 @@ icm memoir search -m "system-architecture" "service" --label "domain:auth"
 # Inspect neighborhood
 icm memoir inspect -m "system-architecture" "auth-service" -D 2
 
+# Links carry provenance and a history: an invalidated link is kept with its
+# end date but ignored by traversal, neighbors, stats and export. Linking the
+# same edge again adds a new active link; the old one stays in the history
+icm memoir link -m "system-architecture" --from "api-gateway" --to "redis" -r depends-on -s "pr:42"
+icm memoir unlink -m "system-architecture" --from "api-gateway" --to "redis" -r depends-on
+icm memoir inspect -m "system-architecture" "api-gateway" --history
+
 # A concept shows the exact attributes stored for it in the facts layer:
 # facts under each `entity:<name>` label of the concept, then under its name
 icm memoir add-concept -m "system-architecture" -n "auth-service" -d "..." -l "entity:service:auth"
@@ -409,7 +416,8 @@ memories and memoirs.
 | `icm_memoir_refine` | Update a concept's definition |
 | `icm_memoir_search` | Full-text search, optionally filtered by label |
 | `icm_memoir_search_all` | Search across all memoirs |
-| `icm_memoir_link` | Create typed relation between concepts |
+| `icm_memoir_link` | Create typed relation between concepts (optional `source` for provenance) |
+| `icm_memoir_unlink` | Invalidate a relation (kept as history) or delete it with `hard` |
 | `icm_memoir_set_ontology` | Declare allowed concept types and relations (or clear them) |
 | `icm_memoir_inspect` | Inspect concept and graph neighborhood (BFS) |
 | `icm_memoir_export` | Export graph (json, dot, ascii, ai) with confidence levels |

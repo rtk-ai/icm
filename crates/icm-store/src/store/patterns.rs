@@ -359,7 +359,10 @@ impl SqliteStore {
     ) -> IcmResult<String> {
         // Derive concept name from top keywords
         let concept_name = if cluster.keywords.is_empty() {
-            format!("pattern-{}", &cluster.memory_ids[0][..8])
+            // Ids are arbitrary strings (import keeps the exported id), so a
+            // byte slice could cut a multi-byte char or run past the end.
+            let id = cluster.memory_ids.first().map_or("", String::as_str);
+            format!("pattern-{}", truncate_at_char_boundary(id, 8))
         } else {
             cluster
                 .keywords

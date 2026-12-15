@@ -436,6 +436,36 @@ fn test_search_concepts_by_label_escapes_wildcards() {
 
 // === Vector search tests ===
 
+/// A cluster without keywords names its concept from the first memory id.
+/// That id can be shorter than 8 bytes or multi-byte; a byte slice panicked.
+#[test]
+fn test_extract_pattern_as_concept_short_and_multibyte_ids() {
+    let store = test_store();
+    let memoir_id = store.create_memoir(make_memoir("patterns")).unwrap();
+    for (id, expected) in [
+        ("é", "pattern-é"),
+        ("abc", "pattern-abc"),
+        ("aaaaaaaéb", "pattern-aaaaaaa"),
+    ] {
+        let cluster = PatternCluster {
+            representative_summary: "no keywords".into(),
+            memory_ids: vec![id.into()],
+            keywords: Vec::new(),
+            count: 1,
+        };
+        store
+            .extract_pattern_as_concept(&cluster, &memoir_id)
+            .unwrap();
+        assert!(
+            store
+                .get_concept_by_name(&memoir_id, expected)
+                .unwrap()
+                .is_some(),
+            "missing concept {expected}"
+        );
+    }
+}
+
 fn typed(memoir_id: &str, name: &str, ty: &str) -> Concept {
     let mut c = Concept::new(memoir_id.into(), name.into(), format!("{name} def"));
     c.labels.push(Label::new(icm_core::TYPE_NAMESPACE, ty));

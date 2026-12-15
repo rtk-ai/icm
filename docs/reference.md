@@ -306,6 +306,12 @@ icm memoir search -m "system-architecture" "service" --label "domain:auth"
 # Inspect neighborhood
 icm memoir inspect -m "system-architecture" "auth-service" -D 2
 
+# A concept shows the exact attributes stored for it in the facts layer:
+# facts under each `entity:<name>` label of the concept, then under its name
+icm memoir add-concept -m "system-architecture" -n "auth-service" -d "..." -l "entity:service:auth"
+icm facts set service:auth owner team-core
+icm memoir inspect -m "system-architecture" "auth-service"   # lists service:auth.owner = team-core
+
 # Recall with graph context: also prints the memoir concepts the query is
 # about, with their typed relations (MCP: "concepts": true on icm_memory_recall)
 icm recall "why is checkout slow" --concepts

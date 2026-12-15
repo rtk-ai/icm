@@ -1665,7 +1665,10 @@ mod tests {
         ensure_vec_init();
         let conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
-        let expected = (3, "d9b7101217ca5344cc92b477cbe721bb32b7e19c25983a4030c5ddc3241d5660");
+        let expected = (
+            3,
+            "d9b7101217ca5344cc92b477cbe721bb32b7e19c25983a4030c5ddc3241d5660",
+        );
         assert_eq!(
             (SCHEMA_VERSION, schema_fingerprint(&conn).as_str()),
             expected,

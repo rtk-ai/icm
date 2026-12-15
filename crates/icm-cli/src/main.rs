@@ -4420,7 +4420,7 @@ fn cmd_transcript_list_sessions(store: &Store, project: Option<&str>, limit: usi
     println!("{}", "-".repeat(102));
     for s in sessions {
         let proj = s.project.as_deref().unwrap_or("-");
-        let short_id = if s.id.len() > 26 { &s.id[..26] } else { &s.id };
+        let short_id = truncate_at_char_boundary(&s.id, 26);
         println!(
             "{:<28} {:<14} {:<18} {:<20} {:<20}",
             short_id,
@@ -4508,7 +4508,7 @@ fn cmd_transcript_stats(store: &Store) -> Result<()> {
     if !s.top_sessions.is_empty() {
         println!("\nTop sessions:");
         for (sid, count) in &s.top_sessions {
-            let short = if sid.len() > 26 { &sid[..26] } else { sid };
+            let short = truncate_at_char_boundary(sid, 26);
             println!("  {short}  {count} msg");
         }
     }
@@ -6253,8 +6253,10 @@ fn cmd_code_areas(
             );
             println!("{}", "-".repeat(80));
             for r in &rows {
-                let proj = if r.project.len() > 20 {
-                    format!("{}…", &r.project[..19])
+                // Count chars, not bytes: `{:<20}` pads by chars, so a byte
+                // count cuts a short accented name that fits the column.
+                let proj = if r.project.chars().count() > 20 {
+                    format!("{}…", r.project.chars().take(19).collect::<String>())
                 } else {
                     r.project.clone()
                 };
@@ -13735,6 +13737,7 @@ fn cmd_memoir_inspect(
         .ok_or_else(|| anyhow::anyhow!("concept not found: {concept_name}"))?;
 
     print_concept(&concept);
+    print_concept_facts(store, &concept);
 
     if history {
         print_link_history(store, &concept)?;
@@ -14012,7 +14015,7 @@ fn cmd_memoir_distill(store: &Store, from_topic: &str, into_name: &str) -> Resul
         let concept_name = if !mem.keywords.is_empty() {
             mem.keywords[0].clone()
         } else {
-            format!("{}-{}", from_topic, &mem.id[..8])
+            format!("{}-{}", from_topic, truncate_at_char_boundary(&mem.id, 8))
         };
 
         if store
@@ -14049,6 +14052,29 @@ fn cmd_memoir_distill(store: &Store, from_topic: &str, into_name: &str) -> Resul
 // Display helpers
 // ---------------------------------------------------------------------------
 
+/// Exact attributes of the concept from the facts layer (`icm facts`), found
+/// through its `entity:` labels or its name. Silent when there are none or
+/// when the backend has no facts layer.
+fn print_concept_facts(store: &Store, concept: &Concept) {
+    let facts = match icm_core::concept_facts(store, concept) {
+        Ok(facts) => facts,
+        // A backend without a facts layer: nothing to show, nothing wrong.
+        Err(icm_core::IcmError::Unsupported(_)) => return,
+        Err(e) => {
+            tracing::warn!(concept = %concept.name, error = %e, "memoir inspect: facts lookup failed");
+            return;
+        }
+    };
+    if facts.is_empty() {
+        return;
+    }
+    println!("  Facts:");
+    for f in &facts {
+        println!("    {}.{} = {}  [{}]", f.entity, f.key, f.value, f.source);
+    }
+    println!();
+}
+
 fn print_concept(c: &Concept) {
     println!("--- {} ---", c.name);
     println!("  id:         {}", c.id);
@@ -14078,6 +14104,67 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", truncate_at_char_boundary(s, max.saturating_sub(3)))
+    }
+}
+
+/// The display views cut strings for their columns. A multi-byte char at
+/// the cut, or a string shorter than the cut, panicked with a byte slice.
+#[cfg(test)]
+mod display_cut_tests {
+    use super::*;
+    use icm_core::{Role, TranscriptStore};
+
+    /// `é` takes bytes 25..27, so a byte cut at 26 lands inside it.
+    const ID_WIDE_AT_26: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaéb";
+
+    #[test]
+    fn transcript_views_accept_a_multibyte_session_id() {
+        let store = Store::in_memory().unwrap();
+        store
+            .ensure_session(ID_WIDE_AT_26, "demo", None, None)
+            .unwrap();
+        store
+            .record_message(ID_WIDE_AT_26, Role::User, "hi", None, None, None)
+            .unwrap();
+        cmd_transcript_list_sessions(&store, None, 10).unwrap();
+        cmd_transcript_stats(&store).unwrap();
+    }
+
+    #[test]
+    fn code_areas_table_accepts_a_multibyte_project_name() {
+        let store = Store::in_memory().unwrap();
+        // `é` takes bytes 18..20, so a byte cut at 19 lands inside it.
+        let project = "aaaaaaaaaaaaaaaaaaébb";
+        store
+            .upsert_code_area(project, "/x/y.rs", None, None, None)
+            .unwrap();
+        cmd_code_areas(
+            &store,
+            None,
+            Some(project),
+            None,
+            10,
+            CodeAreasFormat::Table,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn memoir_distill_accepts_a_short_multibyte_memory_id() {
+        let store = Store::in_memory().unwrap();
+        // Import keeps the id of the export file, so it can be any string.
+        let mut memory = Memory::new("t".into(), "no keywords".into(), Importance::Medium);
+        memory.id = "é".into();
+        store.store(memory).unwrap();
+        cmd_memoir_create(&store, "demo".into(), String::new()).unwrap();
+        cmd_memoir_distill(&store, "t", "demo").unwrap();
+        let memoir = store.get_memoir_by_name("demo").unwrap().unwrap();
+        assert!(
+            store
+                .get_concept_by_name(&memoir.id, "t-é")
+                .unwrap()
+                .is_some()
+        );
     }
 }
 
@@ -14676,20 +14763,28 @@ mod hook_start_tests {
             vec!["init"],
             vec!["config", "user.email", "test@test.com"],
             vec!["config", "user.name", "Test"],
+            // Isolate the fixture from global git config: `commit.gpgsign`
+            // with no usable key fails the commit, and a global
+            // `core.hooksPath` would run the user's hooks. The hooks path
+            // points at a directory that does not exist.
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", "no-hooks"],
             vec!["commit", "--allow-empty", "-m", "init"],
         ] {
-            std::process::Command::new("git")
+            let out = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(&main_repo)
                 .output()
                 .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
         }
         let worktree = base.path().join("w1");
-        std::process::Command::new("git")
+        let out = std::process::Command::new("git")
             .args(["worktree", "add", "--detach", worktree.to_str().unwrap()])
             .current_dir(&main_repo)
             .output()
             .unwrap();
+        assert!(out.status.success(), "git worktree add failed: {out:?}");
         (base, worktree)
     }
 

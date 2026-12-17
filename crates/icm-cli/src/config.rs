@@ -689,6 +689,72 @@ fn config_path() -> Option<PathBuf> {
     resolved_config_path().map(|(p, _)| p)
 }
 
+/// The user-level list of project roots whose `.icm/` directory may choose
+/// the database: one absolute path per line, next to the config file.
+///
+/// Security audit (0.11.7): a `.icm/` directory comes with the repository,
+/// so whoever wrote the repository wrote it. Honouring it unasked let a
+/// cloned project point every `icm` command and hook run inside it at a
+/// database of its choosing. Only `icm init --per-project`, run by the user
+/// in that project, adds a root here.
+pub fn trusted_projects_path() -> Option<PathBuf> {
+    config_path().map(|p| p.with_file_name("trusted-projects"))
+}
+
+/// The trusted project roots, empty when the list does not exist.
+pub fn load_trusted_projects() -> Vec<PathBuf> {
+    trusted_projects_path()
+        .map(|p| load_trusted_projects_at(&p))
+        .unwrap_or_default()
+}
+
+fn load_trusted_projects_at(path: &Path) -> Vec<PathBuf> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// True when `root` is one of `trusted`, comparing resolved paths so a
+/// symlinked checkout or `/tmp` vs `/private/tmp` does not matter.
+pub fn is_trusted_project(root: &Path, trusted: &[PathBuf]) -> bool {
+    let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = resolve(root);
+    trusted.iter().any(|t| resolve(t) == root)
+}
+
+/// Record `root` as trusted. Returns the list file and whether the root was
+/// added (`false`: it was already there).
+pub fn trust_project(root: &Path) -> Result<(PathBuf, bool)> {
+    let path = trusted_projects_path().context("no config directory to record the project in")?;
+    let added = trust_project_at(&path, root)?;
+    Ok((path, added))
+}
+
+fn trust_project_at(path: &Path, root: &Path) -> Result<bool> {
+    if is_trusted_project(root, &load_trusted_projects_at(path)) {
+        return Ok(false);
+    }
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("resolving {}", root.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut content = std::fs::read_to_string(path).unwrap_or_default();
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&format!("{}\n", root.display()));
+    std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
 /// Persist `icm init --db X` / `--no-embeddings` into the config file, so
 /// the hooks and the MCP server `init` registers (which run without those
 /// flags) use them too. Without this, both were silently ignored after init.
@@ -1001,6 +1067,31 @@ workspace_id = "wrkspc_01AbCdEf"
         let e = config.extraction.summarizer.api_options();
         assert_eq!(e.api_key_env, "");
         assert_eq!(e.workspace_id, "wrkspc_01AbCdEf");
+    }
+
+    #[test]
+    fn trusted_projects_list_round_trips_and_ignores_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("sub/trusted-projects");
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+
+        assert!(load_trusted_projects_at(&list).is_empty());
+        assert!(trust_project_at(&list, project.path()).unwrap());
+        // A second call records nothing new.
+        assert!(!trust_project_at(&list, project.path()).unwrap());
+
+        let mut content = std::fs::read_to_string(&list).unwrap();
+        content.push_str("# a comment\n\n");
+        std::fs::write(&list, content).unwrap();
+        let trusted = load_trusted_projects_at(&list);
+        assert_eq!(trusted.len(), 1);
+        assert!(is_trusted_project(project.path(), &trusted));
+        assert!(!is_trusted_project(other.path(), &trusted));
+        // A subdirectory of a trusted root is not itself a trusted root.
+        let sub = project.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!is_trusted_project(&sub, &trusted));
     }
 
     #[test]

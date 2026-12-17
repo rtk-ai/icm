@@ -179,7 +179,7 @@ icm init --mode all       # also register the MCP server in every tool that supp
 | الخطاف | ما يفعله |
 |------|-------------|
 | `icm hook start` | يحقن حزمة إيقاظ من ذكريات critical/high عند بدء الجلسة (~500 رمز) |
-| `icm hook pre` | يسمح تلقائيًا بأوامر `icm` في سطر الأوامر (من دون طلب إذن) |
+| `icm hook pre` | يسمح تلقائيًا بأوامر الذاكرة في `icm` مثل `store` و`recall` (من دون طلب إذن)؛ أما `export` و`backup` و`import` و`init` و`--db` وما شابهها فتبقى بحاجة إلى تأكيد |
 | `icm hook post` | يستخرج الحقائق من مخرجات الأدوات كل N استدعاء (استخراج تلقائي) |
 | `icm hook compact` | يستخرج الذكريات من نص المحادثة قبل ضغط السياق |
 | `icm hook prompt` | يحقن السياق المسترجع في بداية كل موجّه من المستخدم |

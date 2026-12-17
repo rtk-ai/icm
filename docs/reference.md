@@ -146,7 +146,7 @@ Installs auto-extraction and auto-recall hooks for all supported tools:
 | Hook | What it does |
 |------|-------------|
 | `icm hook start` | Inject a wake-up pack of critical/high memories at session start (~500 tokens) |
-| `icm hook pre` | Auto-allow `icm` CLI commands (no permission prompt) |
+| `icm hook pre` | Auto-allow `icm` memory commands such as `store` and `recall` (no permission prompt); `export`, `backup`, `import`, `init`, `--db` and the like still ask |
 | `icm hook post` | Extract facts from tool output every N calls (auto-extraction) |
 | `icm hook compact` | Extract memories from transcript before context compression |
 | `icm hook prompt` | Inject recalled context at the start of each user prompt |
@@ -567,6 +567,14 @@ ICM auto-detects a project-local `.icm/config.toml` from the current
 working directory. A relative `[store].path` is resolved against the
 git root, so all `icm` commands within the project tree use the
 scoped database without needing `--db` on every invocation.
+
+A project-local `.icm/` is used only for a project you trusted: `icm
+init --per-project` records the project root in `trusted-projects`,
+next to your `config.toml`. A cloned repository that ships its own
+`.icm/` is ignored (with a warning) until you run that command in it.
+The `[store].path` of a project config must be relative and stay inside
+the project; for a database elsewhere, set `[store].path` in your own
+config file or `ICM_DB`.
 
 ### Configuration
 

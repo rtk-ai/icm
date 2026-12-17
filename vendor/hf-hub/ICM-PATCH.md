@@ -16,6 +16,14 @@ Changes, all in `src/api/sync.rs` and marked `ICM patch (issue #507)`:
    and the download starts over, instead of appending the whole file after
    the partial bytes.
 
+A third change is marked `ICM patch (security audit 0.11.7)`:
+
+3. `Api::metadata`: the size probe sent after the Hub's redirect is a new
+   request, which the agent's `RedirectAuthHeaders::SameHost` policy does not
+   cover, so the `Authorization` header (the Hugging Face token) went to the
+   host the redirect named. It is now sent only when that URL has the Hub
+   endpoint's scheme, host and port, as the download itself already does.
+
 Repository tooling and the example were left out. Everything else is
 unchanged (`git log -- vendor/hf-hub` shows the pristine import first).
 

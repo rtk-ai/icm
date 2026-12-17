@@ -11,6 +11,12 @@ use super::*;
 /// schema — without this, a crafted id containing `/`, `..`, `?`, or `#`
 /// could redirect which REST endpoint is actually hit instead of just
 /// addressing the intended document (audit finding).
+///
+/// Security audit (0.11.7): encoding alone leaves `.` and `..` intact, and
+/// the HTTP client resolves them like any URL parser does (`%2E%2E`
+/// included), so `icm_memories/_doc/..` became `icm_memories/` — the route
+/// that deletes the whole index on a `DELETE`. Use [`doc_id_segment`] for a
+/// caller-supplied document id.
 pub(crate) fn url_encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -22,6 +28,21 @@ pub(crate) fn url_encode_path_segment(s: &str) -> String {
         }
     }
     out
+}
+
+/// A caller-supplied document id as a path segment, or `None` when no
+/// document can have that id: empty, `.` or `..`, which a URL parser drops
+/// or resolves instead of sending.
+pub(crate) fn doc_id_segment(id: &str) -> Option<String> {
+    match id {
+        "" | "." | ".." => None,
+        _ => Some(url_encode_path_segment(id)),
+    }
+}
+
+/// [`doc_id_segment`] for a write: an id no document can have is refused.
+pub(crate) fn invalid_id_guard(id: &str) -> IcmResult<String> {
+    doc_id_segment(id).ok_or_else(|| IcmError::NotFound(id.to_string()))
 }
 
 // Pure helpers (self-contained, mirror the other backends)

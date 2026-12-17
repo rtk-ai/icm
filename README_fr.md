@@ -184,7 +184,7 @@ Ce que font les hooks :
 | Hook | Ce qu'il fait |
 |------|-------------|
 | `icm hook start` | Injecte au début de la session un paquet de réveil de mémoires critical/high (~500 tokens) |
-| `icm hook pre` | Autorise automatiquement les commandes CLI `icm` (sans demande de permission) |
+| `icm hook pre` | Autorise automatiquement les commandes mémoire d'`icm` comme `store` et `recall` (sans demande de permission) ; `export`, `backup`, `import`, `init`, `--db` et similaires demandent toujours confirmation |
 | `icm hook post` | Extrait des faits de la sortie des outils tous les N appels (extraction automatique) |
 | `icm hook compact` | Extrait des mémoires de la transcription avant la compression du contexte |
 | `icm hook prompt` | Injecte le contexte rappelé au début de chaque prompt de l'utilisateur |

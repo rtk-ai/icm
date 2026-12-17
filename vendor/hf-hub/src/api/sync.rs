@@ -65,11 +65,31 @@ impl HeaderAgent {
     }
 
     fn get(&self, url: &str) -> RequestBuilder<WithoutBody> {
+        self.get_for(url, true)
+    }
+
+    /// ICM patch (security audit 0.11.7): [`Self::get`], leaving the
+    /// `Authorization` header out when `with_auth` is false.
+    fn get_for(&self, url: &str, with_auth: bool) -> RequestBuilder<WithoutBody> {
         let mut request = self.agent.get(url);
         for (header, value) in &self.headers {
+            if !with_auth && *header == AUTHORIZATION {
+                continue;
+            }
             request = request.header(*header, value);
         }
         request
+    }
+}
+
+/// ICM patch (security audit 0.11.7): true when both URLs have the same
+/// scheme, host and port. Anything that does not parse is another origin.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (a.parse::<Uri>(), b.parse::<Uri>()) {
+        (Ok(a), Ok(b)) => {
+            a.host().is_some() && a.scheme() == b.scheme() && a.authority() == b.authority()
+        }
+        _ => false,
     }
 }
 
@@ -574,8 +594,13 @@ impl Api {
                 .expect("location header in redirect");
             let location = std::str::from_utf8(location.as_bytes())
                 .map_err(|_| ApiError::InvalidHeader("etag"))?;
+            // ICM patch (security audit 0.11.7): this is a new request, so
+            // the agent's `RedirectAuthHeaders::SameHost` policy does not
+            // cover it and the Hub token went to whatever host the redirect
+            // named (the CDN). Send it only back to the Hub itself, as the
+            // download does.
             self.client
-                .get(location)
+                .get_for(location, same_origin(location, &self.endpoint))
                 .header(RANGE, "bytes=0-0")
                 .call()
                 .map_err(Box::new)?

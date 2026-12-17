@@ -275,6 +275,7 @@ pub fn make_summarizer(kind: ProviderKind, api: &ApiOptions) -> Result<Box<dyn S
 // CLI-shellout providers — write prompt to stdin, capture stdout
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 fn run_cli(binary: &str, args: &[&str], stdin_payload: &str, timeout: Duration) -> Result<String> {
     run_cli_in(binary, args, stdin_payload, timeout, &[], None)
 }
@@ -445,7 +446,8 @@ fn claude_rejected_a_flag(err: &anyhow::Error) -> bool {
 /// thinking, so don't pay for it.
 const CLAUDE_WORKER_ENV: &[(&str, &str)] = &[("MAX_THINKING_TOKENS", "0")];
 
-/// An empty, stable directory to run the `claude` worker from (#472). The
+/// An empty, stable directory to run the CLI workers from (#472; `codex` and
+/// `gemini` too since the 0.11.7 security audit). The
 /// worker used to inherit the cwd of the session that just ended, so each
 /// project left its own entry under `~/.claude/projects/`. It lives in ICM's
 /// own cache directory, which belongs to the user: a fixed name under the
@@ -490,6 +492,27 @@ impl Summarizer for ClaudeCliSummarizer {
     }
 }
 
+/// Arguments for the `codex exec` worker.
+///
+/// Security audit (0.11.7): the prompt carries raw tool output, which is
+/// untrusted text, and `codex exec` is a full agent run with a shell tool.
+/// It used to start in the project with no flag at all, so the project's
+/// `AGENTS.md` and the user's sandbox setting applied (`workspace-write` or
+/// `danger-full-access` for some). The worker now runs from ICM's bare
+/// worker directory with the read-only sandbox stated explicitly;
+/// `--skip-git-repo-check` is what lets `codex exec` start outside a git
+/// repository.
+fn codex_cli_args(model: &str) -> Vec<&str> {
+    vec![
+        "exec",
+        "--model",
+        model,
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+    ]
+}
+
 pub struct CodexCliSummarizer;
 
 impl Summarizer for CodexCliSummarizer {
@@ -498,8 +521,9 @@ impl Summarizer for CodexCliSummarizer {
     }
     fn summarize(&self, req: &SummarizeRequest<'_>) -> Result<String> {
         let model = req.model.unwrap_or("gpt-5-mini");
-        let args = vec!["exec", "--model", model];
-        run_cli("codex", &args, req.prompt, req.timeout).map(trim_response)
+        let args = codex_cli_args(model);
+        let dir = claude_worker_dir();
+        run_cli_in("codex", &args, req.prompt, req.timeout, &[], dir.as_deref()).map(trim_response)
     }
 }
 
@@ -512,7 +536,19 @@ impl Summarizer for GeminiCliSummarizer {
     fn summarize(&self, req: &SummarizeRequest<'_>) -> Result<String> {
         let model = req.model.unwrap_or("gemini-2.5-flash");
         let args = vec!["-p", "--model", model];
-        run_cli("gemini", &args, req.prompt, req.timeout).map(trim_response)
+        // Same bare directory as the other workers: the prompt carries tool
+        // output the agent read, so the worker must not start in the
+        // project, where `GEMINI.md` and the project settings would load.
+        let dir = claude_worker_dir();
+        run_cli_in(
+            "gemini",
+            &args,
+            req.prompt,
+            req.timeout,
+            &[],
+            dir.as_deref(),
+        )
+        .map(trim_response)
     }
 }
 
@@ -1276,6 +1312,26 @@ mod tests {
 
         assert_eq!(result, ProviderKind::None);
         assert_eq!(named, ProviderKind::Claude, "a named fallback is kept");
+    }
+
+    #[test]
+    fn codex_cli_args_pin_the_read_only_sandbox() {
+        let args = codex_cli_args("gpt-5-mini");
+        assert_eq!(args[0], "exec");
+        let idx = args
+            .iter()
+            .position(|a| *a == "--sandbox")
+            .expect("--sandbox must be passed");
+        assert_eq!(args[idx + 1], "read-only");
+        // The worker runs outside any repository.
+        assert!(args.contains(&"--skip-git-repo-check"));
+        for flag in [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--full-auto",
+            "--approve-for-me",
+        ] {
+            assert!(!args.contains(&flag), "{flag}");
+        }
     }
 
     #[test]

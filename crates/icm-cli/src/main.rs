@@ -1720,7 +1720,25 @@ fn default_db_path() -> PathBuf {
 }
 
 /// Detect the project root (git repository root) from the current directory.
+///
+/// Security audit (0.11.7): git's answer alone is not enough. Git reports
+/// the work tree of whatever git directory it discovers from the current
+/// directory, and a repository can contain a directory laid out like one
+/// whose `core.worktree` names another project: from inside it, the
+/// "project root" was that other, possibly trusted, project. The root is
+/// therefore used only when it is also the nearest ancestor of the current
+/// directory that holds a `.git` entry.
 fn detect_project_root() -> Option<PathBuf> {
+    let reported = git_toplevel()?;
+    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let nearest = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
+    (reported.canonicalize().ok()? == nearest).then_some(reported)
+}
+
+/// What `git rev-parse --show-toplevel` answers in the current directory.
+fn git_toplevel() -> Option<PathBuf> {
     std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -9189,6 +9207,23 @@ fn cmd_import_from_export(
 /// needed — all committed WAL frames are folded into the backup file.
 ///
 /// Returns the path the backup was written to.
+/// A backup icm names itself is a new file. Anything already at that name
+/// is refused, a symbolic link above all: SQLite would follow it and write
+/// the copy of the database wherever it points.
+///
+/// Security audit (0.11.7): a project-local database sits in a directory
+/// the repository controls, so a link committed at a future backup's name
+/// took the backup out of the project, or over another SQLite file.
+fn ensure_new_backup_file(backup: &Path) -> Result<()> {
+    if backup.symlink_metadata().is_ok() {
+        anyhow::bail!(
+            "{} already exists: not writing a backup over it",
+            backup.display()
+        );
+    }
+    Ok(())
+}
+
 fn backup_db(db_path: &std::path::Path) -> Result<PathBuf> {
     use std::ffi::OsString;
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -9198,6 +9233,7 @@ fn backup_db(db_path: &std::path::Path) -> Result<PathBuf> {
         .unwrap_or_else(|| OsString::from("memories.db"));
     backup_name.push(format!(".backup-{ts}"));
     let backup = db_path.with_file_name(&backup_name);
+    ensure_new_backup_file(&backup)?;
 
     // Open the source with a maintenance (writable) connection so the Backup
     // API can checkpoint and include all WAL frames. Open-maintenance skips
@@ -10560,11 +10596,17 @@ impl WorkerLock {
     fn acquire(db_path: &std::path::Path, kind: &str) -> Result<Option<Self>> {
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
             let lock_path = db_path.with_extension(format!("{kind}.lock"));
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
+                // Never through a symbolic link (security audit 0.11.7):
+                // beside a project-local database the repository chooses
+                // what sits at this name, and the open would create a file
+                // wherever a link points.
+                .custom_flags(libc::O_NOFOLLOW)
                 // We only need a valid fd to flock; never write to or
                 // truncate the lockfile (state lives in the advisory lock).
                 .truncate(false)
@@ -12513,6 +12555,7 @@ fn cmd_embed_migrate(
         .unwrap_or_else(|| std::ffi::OsString::from("memories.db"));
     backup_name.push(format!(".pre-embed-migrate-{ts}"));
     let backup = db_path.with_file_name(&backup_name);
+    ensure_new_backup_file(&backup)?;
     store
         .backup_to(&backup)
         .with_context(|| format!("backup to {}; nothing was changed", backup.display()))?;
@@ -16008,6 +16051,56 @@ mod read_only_requested_tests {
 }
 
 #[cfg(test)]
+mod sidecar_symlink_tests {
+    //! Security audit 0.11.7: the files icm creates beside the database are
+    //! named after it, and beside a project-local database the repository
+    //! decides what already sits at those names.
+    use super::*;
+
+    #[test]
+    fn a_backup_never_lands_on_an_existing_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("memories.db.backup-20260101-000000");
+        assert!(ensure_new_backup_file(&backup).is_ok());
+
+        std::fs::write(&backup, "").unwrap();
+        assert!(ensure_new_backup_file(&backup).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("memories.db.backup-20260101-000000");
+        // An existing target, then a dangling link.
+        let existing = outside.path().join("other-app.db");
+        std::fs::write(&existing, "").unwrap();
+        for target in [existing, outside.path().join("not-yet.db")] {
+            let _ = std::fs::remove_file(&backup);
+            std::os::unix::fs::symlink(&target, &backup).unwrap();
+            assert!(ensure_new_backup_file(&backup).is_err());
+        }
+        assert!(!outside.path().join("not-yet.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_lock_never_follows_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let target = outside.path().join("created-by-the-lock");
+        std::os::unix::fs::symlink(&target, db.with_extension("extract.lock")).unwrap();
+
+        assert!(WorkerLock::acquire(&db, "extract").is_err());
+        assert!(!target.exists());
+        // An ordinary lock beside it still works.
+        assert!(WorkerLock::acquire(&db, "consolidate").unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
 mod resolve_db_path_tests {
     use super::*;
 
@@ -16247,6 +16340,60 @@ mod resolve_db_path_tests {
             let resolution = resolve_db_with(None, &cfg, &trusted);
             assert_eq!(resolution.path, default_db_path());
             assert!(resolution.ignored_project.is_some());
+        });
+    }
+
+    #[test]
+    fn project_root_is_not_taken_from_a_redirecting_git_directory() {
+        with_isolated_cwd(|dir| {
+            // `dir` is a repository the user did not trust; `other` is a
+            // project they did.
+            git_init(dir);
+            let other = tempfile::tempdir().unwrap();
+            let other_root = other.path().canonicalize().unwrap();
+            git_init(&other_root);
+            std::fs::create_dir_all(other_root.join(".icm")).unwrap();
+            std::fs::write(other_root.join(".icm").join("memories.db"), "").unwrap();
+
+            // A directory laid out like a git directory, whose work tree is
+            // the other project: from inside it, git reports that project.
+            let git = |args: &[&str]| {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap();
+            };
+            git(&["init", "-q", "--bare", "vendor"]);
+            git(&["--git-dir", "vendor", "config", "core.bare", "false"]);
+            git(&[
+                "--git-dir",
+                "vendor",
+                "config",
+                "core.worktree",
+                other_root.to_str().unwrap(),
+            ]);
+            std::env::set_current_dir(dir.join("vendor")).unwrap();
+
+            assert_eq!(detect_project_root(), None);
+            let resolution = resolve_db_with(
+                None,
+                &config::Config::default(),
+                std::slice::from_ref(&other_root),
+            );
+            assert_eq!(resolution.path, default_db_path());
+        });
+    }
+
+    #[test]
+    fn project_root_is_found_from_a_subdirectory() {
+        with_isolated_cwd(|dir| {
+            git_init(dir);
+            let sub = dir.join("a").join("b");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::env::set_current_dir(&sub).unwrap();
+            let root = detect_project_root().expect("the repository root");
+            assert_eq!(root.canonicalize().unwrap(), dir.to_path_buf());
         });
     }
 

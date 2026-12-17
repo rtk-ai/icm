@@ -16594,7 +16594,26 @@ mod is_icm_command_tests {
     fn allows_the_running_binary_by_absolute_path() {
         let (_dir, exe) = fake_icm_exe();
         let cmd = format!("{} store -t a -c b", exe.display());
-        assert!(is_icm_command_for(&cmd, Some(&exe)));
+        // The path is approved when it is written with characters a shell
+        // leaves alone. A Windows temp directory often is not: the
+        // canonical form starts with `\\?\` and the short form holds a
+        // `~` (`C:\Users\RUNNER~1\...`); such a path asks the user.
+        let plain = shell_words(&cmd).is_some();
+        assert!(plain || cfg!(windows), "unexpected temp path: {cmd}");
+        assert_eq!(is_icm_command_for(&cmd, Some(&exe)), plain);
+    }
+
+    #[test]
+    fn a_path_a_shell_could_rewrite_asks_the_user() {
+        let (_dir, exe) = fake_icm_exe();
+        for cmd in [
+            r"\\?\C:\tools\icm.exe topics",
+            r"C:\Users\RUNNER~1\icm.exe topics",
+            "/opt/my tools/icm topics",
+            "~/bin/icm topics",
+        ] {
+            assert!(!is_icm_command_for(cmd, Some(&exe)), "{cmd}");
+        }
     }
 
     // ── Security audit 0.11.7: program must be icm itself ───────────────

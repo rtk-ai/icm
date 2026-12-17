@@ -4910,8 +4910,9 @@ fn icm_segment_allowed(segment: &str, self_exe: Option<&Path>) -> bool {
     // on quoting (`\"` ends a string in PowerShell, not in bash), so text
     // that is one quoted word here can be a separate `--db` word there.
     // `%VAR:~0,0%` expands to nothing in `cmd.exe`, even inside quotes,
-    // which would splice `--d%X:~0,0%b` back into `--db`.
-    if segment.contains("--db") || segment.matches('%').count() >= 2 {
+    // which would splice `--d%X:~0,0%b` back into `--db`; so does its caret
+    // escape (`--d^b`), which single quotes do not protect there.
+    if segment.contains("--db") || segment.contains('^') || segment.matches('%').count() >= 2 {
         return false;
     }
     let Some(words) = shell_words(segment) else {
@@ -16546,6 +16547,8 @@ mod is_icm_command_tests {
             r#"icm recall x "--d${nope}b" ./m.db"#,
             "icm recall x --d^b m.db",
             r#"icm recall x "--d%PATH:~0,0%b" m.db"#,
+            // `cmd.exe` has no single quotes: this is `--db m.db` there.
+            "icm store -c ' --d^b m.db '",
             // One quoted word in bash, a separate `--db` word in PowerShell.
             r#"icm store -c "a\" --db x \"b""#,
             // Even as plain content: the raw text is refused.

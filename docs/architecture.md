@@ -613,6 +613,8 @@ resolve_db_path(cli_db, cfg)
 
 `detect_project_root()` shells out to `git rev-parse --show-toplevel`. If the current directory is not inside a git repository, levels 4-5 are skipped.
 
+Levels 4-5 also apply only to a **trusted** project. A `.icm/` directory travels with the repository, so its content is whatever the repository's author committed; ICM honours it only for the project roots listed in `trusted-projects`, a file next to the user's `config.toml` that `icm init --per-project` appends to. Even then the database must be a file inside the project: an absolute `[store].path`, one with `..`, or a symlink leading out of the tree is refused. When a `.icm/` is passed over, every command except the hooks prints a warning saying why, and `icm config` shows `trusted = false`.
+
 ### Per-project database
 
 `icm init --per-project` creates `<git-root>/.icm/config.toml`:

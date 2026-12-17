@@ -12,6 +12,9 @@
 #   3. [store].path in this config file
 #   4. <project-root>/.icm/config.toml [store].path (auto-detected via git root)
 #   5. <project-root>/.icm/memories.db (auto-detected via git root)
+#      4 and 5 only for a project trusted with `icm init --per-project`
+#      (listed in `trusted-projects`, next to this file), and only for a
+#      database inside that project.
 #   6. Platform default data directory (see src/main.rs default_db_path)
 
 [store]

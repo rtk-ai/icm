@@ -45,6 +45,8 @@ icm init --per-project
 | 5 | `.icm/memories.db` | Auto-detected at git root (if file exists) |
 | 6 | Platform default | `~/.local/share/icm/memories.db` |
 
+Levels 4 and 5 need the project to be trusted: `icm init --per-project` records its root in `trusted-projects`, next to your `config.toml`. A repository that arrives with its own `.icm/` is ignored, with a warning, until you run that command in it; and a project config can only name a database inside the project.
+
 Run `icm config` to see the active resolution chain with source tracing.
 
 This auto-detects your AI tools and configures the MCP server. Supports 14 tools: Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Gemini, Zed, Amp, Amazon Q, Cline, Roo Code, Kilo Code, Codex CLI, OpenCode.

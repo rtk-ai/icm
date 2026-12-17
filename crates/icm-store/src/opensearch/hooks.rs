@@ -208,7 +208,8 @@ impl OpenSearchStore {
         self.request(
             "POST",
             &format!(
-                "{IDX_CONSOLIDATION_JOBS}/_update/{id}?{}",
+                "{IDX_CONSOLIDATION_JOBS}/_update/{}?{}",
+                invalid_id_guard(id)?,
                 self.refresh_param()
             ),
             Some(json!({
@@ -223,7 +224,8 @@ impl OpenSearchStore {
         self.request(
             "POST",
             &format!(
-                "{IDX_CONSOLIDATION_JOBS}/_update/{id}?{}",
+                "{IDX_CONSOLIDATION_JOBS}/_update/{}?{}",
+                invalid_id_guard(id)?,
                 self.refresh_param()
             ),
             Some(json!({
@@ -243,7 +245,8 @@ impl OpenSearchStore {
         let resp = self.request(
             "POST",
             &format!(
-                "{IDX_CONSOLIDATION_JOBS}/_update/{id}?{}",
+                "{IDX_CONSOLIDATION_JOBS}/_update/{}?{}",
+                invalid_id_guard(id)?,
                 self.refresh_param()
             ),
             Some(json!({

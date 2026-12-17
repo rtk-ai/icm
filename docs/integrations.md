@@ -35,7 +35,7 @@ icm init --mode all
 
 | Hook | Event | What it does |
 |------|-------|-------------|
-| `icm hook pre` | PreToolUse | Auto-allow `icm` commands |
+| `icm hook pre` | PreToolUse | Auto-allow `icm` memory commands (`store`, `recall`, ...) |
 | `icm hook post` | PostToolUse | Extract facts every 15 calls |
 | `icm hook compact` | PreCompact | Extract before context compression; with `[extraction.conversation] enabled`, queue the conversation for LLM extraction |
 | `icm hook prompt` | UserPromptSubmit | Inject recalled context; with `[extraction] each_prompt`, run the keyword pass over the agent's last turn in the background; with `[extraction.conversation] in_session`, queue full conversation excerpts for LLM extraction |
@@ -159,7 +159,7 @@ args = ["serve"]
 ```
 
 **Hooks:** `~/.codex/hooks.json` — the `hook` mode installs three hooks
-by default: SessionStart, PreToolUse (auto-allow `icm` commands),
+by default: SessionStart, PreToolUse (auto-allow `icm` memory commands),
 and UserPromptSubmit (recall injection).
 
 **PostToolUse is opt-in** (issue #288): Codex fires PostToolUse on
@@ -242,7 +242,7 @@ system prompt at startup.
 
 | Hook | Event | What it does |
 |------|-------|-------------|
-| `icm hook pre` | `pre_tool` (matcher `bash`) | Auto-allow `icm` commands |
+| `icm hook pre` | `pre_tool` (matcher `bash`) | Auto-allow `icm` memory commands (`store`, `recall`, ...) |
 | `icm hook post` | `post_tool` (all tools) | Extract facts from tool output |
 
 Vibe's hook system only offers `pre_tool`, `post_tool` and `post_agent`

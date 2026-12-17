@@ -63,7 +63,10 @@ prune_threshold = 0.1
 # Set to false to disable embeddings entirely (no model download, keyword search only)
 # enabled = false
 
-# Embedding model (fastembed model_code). Default when unset: Qdrant/multilingual-e5-large-onnx (1024d, 100+ languages).
+# Embedding model (fastembed model_code, or enum variant name for quantized
+# variants that share a model_code with their unquantized sibling, such as
+# "EmbeddingGemma300MQ4" or "SnowflakeArcticEmbedXSQ"). Default when unset:
+# Qdrant/multilingual-e5-large-onnx (1024d, 100+ languages).
 # The model that produced the stored vectors is recorded in the database and wins over this
 # setting; switch with `icm embed --migrate`.
 # Other options:
@@ -71,6 +74,7 @@ prune_threshold = 0.1
 #   "Xenova/bge-small-en-v1.5"            — 384d, quantized English-only
 #   "intfloat/multilingual-e5-base"       — 768d, multilingual (more accurate, slower)
 #   "intfloat/multilingual-e5-large"      — 1024d, multilingual (best accuracy, largest)
+#   "EmbeddingGemma300MQ4"                — 768d, 4-bit quantized multilingual (~188 MB)
 #   "Xenova/all-MiniLM-L12-v2"            — 384d, English
 #   "jinaai/jina-embeddings-v2-base-code" — 768d, code-optimized
 # model = "intfloat/multilingual-e5-base"
@@ -194,6 +198,30 @@ server_token_env = ""
 # Maximum memories to inject from the server.
 server_limit = 10
 server_timeout_ms = 800
+# Prompts with fewer words get no recall ("ok", "oui"). 0: every prompt.
+# Each Han, kana or Hangul character counts as one word.
+min_prompt_words = 3
+# Leave out memories already injected earlier in the same session (they
+# are still in the context). Reset when the session starts or compacts.
+skip_seen = true
+
+# Rerank `icm recall` results with a /v1/systemone decision model (the
+# prompt hook never reranks). The query and the candidate memories are
+# sent to that server. Empty: off.
+#   "jev" | "jev:<model>"   TypeSafe's hosted Jev API, needs TYPESAFE_API_KEY
+#   "laya" | "laya:<model>" a Laya server (laya-serve), local by default;
+#                            no model = the server picks the checkpoint
+reranker = ""
+# Endpoint override. Empty: api.typesafe.ai for Jev,
+# http://127.0.0.1:8000/v1/systemone for Laya. Plain http to a remote
+# host warns: the key and the memories would travel unencrypted.
+reranker_url = ""
+# Variable holding the bearer key. Empty: TYPESAFE_API_KEY for Jev,
+# LAYA_API_KEY for Laya (optional: only if the server sets one).
+reranker_api_key_env = ""
+# Past this, on any error, or without Jev's key, recall answers without
+# reranking (warning).
+reranker_timeout_ms = 10000
 
 [wakeup]
 # SessionStart hook (Layer 1): wake-up pack of critical/high-importance

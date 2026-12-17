@@ -17,12 +17,15 @@ mod extract_semantic;
 // own 2D layout, and (issue: large real stores scatter/stall when laid out
 // client-side in the browser) a 3D variant the web dashboard now computes
 // server-side in web.rs instead of running physics in the browser.
+#[cfg(feature = "http-api")]
+mod aml;
 #[cfg(any(feature = "tui", feature = "web"))]
 mod graph_layout;
 #[cfg(feature = "http-api")]
 mod http_api;
 mod import;
 mod install_manifest;
+mod jev;
 #[cfg(test)]
 mod learn_tests;
 #[cfg(feature = "http-api")]
@@ -51,11 +54,11 @@ use serde_json::Value;
 
 use icm_core::{
     Concept, ConceptLink, DEDUP_SIMILARITY_THRESHOLD, Feedback, FeedbackStore, Importance, Label,
-    MSG_NO_MEMORIES, Memoir, MemoirStore, Memory, MemoryStore, Relation, WakeUpFormat,
-    WakeUpOptions, build_wake_up, find_similar_memory, format_local, is_preference_topic,
-    keyword_matches, project_matches, topic_matches,
+    MSG_NO_MEMORIES, Memoir, MemoirStore, Memory, MemoryStore, Ontology, Relation, RelationRule,
+    WakeUpFormat, WakeUpOptions, build_wake_up, find_similar_memory, format_local,
+    is_preference_topic, keyword_matches, project_matches, topic_matches,
 };
-use icm_store::Store;
+use icm_store::{Store, TopicMergeStats};
 
 #[derive(Parser)]
 #[command(
@@ -180,6 +183,11 @@ enum Commands {
         /// `$ICM_RECALL_ENGINE`.
         #[arg(long)]
         engine: Option<String>,
+
+        /// Also print the memoir concepts the query is about (up to 3),
+        /// with their typed relations. Ignored with `--format json|toml`.
+        #[arg(long)]
+        concepts: bool,
     },
 
     /// List memories
@@ -290,6 +298,12 @@ enum Commands {
 
     /// List all topics
     Topics,
+
+    /// Merge or rename topics
+    Topic {
+        #[command(subcommand)]
+        action: TopicAction,
+    },
 
     /// Show global statistics
     Stats,
@@ -970,6 +984,39 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum TopicAction {
+    /// Merge every memory from one topic into another
+    Merge {
+        /// Topic to merge from
+        from: String,
+        /// Topic to merge into
+        into: String,
+        /// Preview without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Drop source memories whose summary already exists in the target
+        #[arg(long)]
+        dedupe: bool,
+        /// Apply the change (default is a preview)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Rename a topic (the target must not exist yet)
+    Rename {
+        /// Current topic name
+        old: String,
+        /// New topic name
+        new: String,
+        /// Preview without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply the change (default is a preview)
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum EmbeddingsAction {
     /// Show whether the onnxruntime runtime is installed.
     Status,
@@ -1137,6 +1184,34 @@ enum MemoirCommands {
         /// Relation type
         #[arg(short, long)]
         relation: CliRelation,
+
+        /// Where the link comes from (e.g. "user", "pr:42", "memory:<id>")
+        #[arg(short, long)]
+        source: Option<String>,
+    },
+
+    /// Mark a link as no longer true. It stays in the history (see
+    /// `inspect --history`) but is ignored by traversal and stats.
+    Unlink {
+        /// Memoir name
+        #[arg(short, long)]
+        memoir: String,
+
+        /// Source concept name
+        #[arg(long)]
+        from: String,
+
+        /// Target concept name
+        #[arg(long)]
+        to: String,
+
+        /// Relation type
+        #[arg(short, long)]
+        relation: CliRelation,
+
+        /// Delete the link instead of keeping it as history
+        #[arg(long)]
+        hard: bool,
     },
 
     /// Inspect a concept and its graph neighbors
@@ -1151,6 +1226,10 @@ enum MemoirCommands {
         /// BFS depth for neighborhood exploration
         #[arg(short = 'D', long, default_value = "1")]
         depth: usize,
+
+        /// Also list every link the concept ever had, invalidated ones included
+        #[arg(long)]
+        history: bool,
     },
 
     /// Export memoir graph as JSON or DOT (Graphviz)
@@ -1164,6 +1243,13 @@ enum MemoirCommands {
         format: String,
     },
 
+    /// Manage the memoir's ontology: allowed concept types and the relations
+    /// permitted between them. Writes that break it are rejected.
+    Ontology {
+        #[command(subcommand)]
+        command: OntologyCommands,
+    },
+
     /// Distill memories from a topic into concepts in a memoir
     Distill {
         /// Source memory topic
@@ -1173,6 +1259,48 @@ enum MemoirCommands {
         /// Target memoir name
         #[arg(long)]
         into: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum OntologyCommands {
+    /// Attach (or replace) the ontology. Existing concepts and links that
+    /// break it are listed but kept.
+    Set {
+        /// Memoir name
+        #[arg(short, long)]
+        memoir: String,
+
+        /// Allowed concept types (comma-separated), carried by `type:<name>` labels
+        #[arg(short, long, value_delimiter = ',')]
+        types: Vec<String>,
+
+        /// Allowed relations: `relation` or `from:relation:to`, `*` = any type
+        /// (e.g. `incident:caused_by:deploy,*:depends_on:service`)
+        #[arg(short, long, value_delimiter = ',')]
+        relations: Vec<String>,
+
+        /// Every concept must carry a `type:` label
+        #[arg(long)]
+        require_type: bool,
+    },
+
+    /// Print the ontology
+    Show {
+        /// Memoir name
+        name: String,
+    },
+
+    /// List existing concepts and links that break the ontology (exit 1 if any)
+    Check {
+        /// Memoir name
+        name: String,
+    },
+
+    /// Remove the ontology: the memoir becomes free-form again
+    Clear {
+        /// Memoir name
+        name: String,
     },
 }
 
@@ -2105,35 +2233,10 @@ fn report_embedding_warning(warning: &str, quiet: bool) {
     }
 }
 
-/// fastembed model codes that really produce 384-dimension vectors.
-/// `FastEmbedder::with_model` also reports 384 for any name it cannot
-/// resolve, so 384 alone does not prove the model exists. A 384-dimension
-/// model missing from this list is treated as unknown, which errs towards
-/// keyword-only, never towards mixing vector spaces.
-#[cfg(feature = "embeddings")]
-const FASTEMBED_384_DIM_MODELS: &[&str] = &[
-    "intfloat/multilingual-e5-small",
-    "Qdrant/all-MiniLM-L6-v2-onnx",
-    "Xenova/all-MiniLM-L6-v2",
-    "Xenova/all-MiniLM-L12-v2",
-    "Xenova/bge-small-en-v1.5",
-    "Qdrant/bge-small-en-v1.5-onnx-Q",
-    "Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q",
-    "Xenova/paraphrase-multilingual-MiniLM-L12-v2",
-    "snowflake/snowflake-arctic-embed-xs",
-    "snowflake/snowflake-arctic-embed-s",
-];
-
 /// Embedder for `model`, or `None` when this binary does not know it.
 #[cfg(feature = "embeddings")]
 fn load_known_embedder(model: &str) -> Option<icm_core::FastEmbedder> {
-    use icm_core::Embedder as _;
-    let embedder = icm_core::FastEmbedder::with_model(model);
-    let unresolved = embedder.dimensions() == 384
-        && !FASTEMBED_384_DIM_MODELS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(model));
-    (!unresolved).then_some(embedder)
+    icm_core::FastEmbedder::try_with_model(model).ok()
 }
 
 #[cfg(not(feature = "embeddings"))]
@@ -2526,38 +2629,55 @@ fn main() -> Result<()> {
             format,
             max_tokens,
             engine,
+            concepts,
         } => {
             #[cfg(feature = "embeddings")]
             let emb_ref = embedder.as_ref().map(|e| e as &dyn icm_core::Embedder);
             #[cfg(not(feature = "embeddings"))]
             let emb_ref: Option<&dyn icm_core::Embedder> = None;
-            match icm_store::RecallEngine::resolve(engine.as_deref(), max_tokens.is_some())? {
-                icm_store::RecallEngine::V2 => cmd_recall_v2(
-                    &store,
-                    emb_ref,
-                    &icm_store::RecallRequest {
-                        query: &query,
+            let reranker = jev::Reranker::from_config(&cfg.recall)?;
+            let show_concepts = concepts
+                && matches!(
+                    format,
+                    recall_format::RecallFormat::Toon | recall_format::RecallFormat::Detail
+                );
+            let res =
+                match icm_store::RecallEngine::resolve(engine.as_deref(), max_tokens.is_some())? {
+                    icm_store::RecallEngine::V2 => cmd_recall_v2(
+                        &store,
+                        emb_ref,
+                        reranker.as_ref(),
+                        &icm_store::RecallRequest {
+                            query: &query,
+                            limit,
+                            max_tokens,
+                            topic: topic.as_deref(),
+                            keyword: keyword.as_deref(),
+                            project: project.as_deref(),
+                            now: None,
+                            expand_neighbors: true,
+                        },
+                        format,
+                    ),
+                    icm_store::RecallEngine::Legacy => cmd_recall(
+                        &store,
+                        emb_ref,
+                        &query,
+                        topic.as_deref(),
                         limit,
-                        max_tokens,
-                        topic: topic.as_deref(),
-                        keyword: keyword.as_deref(),
-                        project: project.as_deref(),
-                        now: None,
-                        expand_neighbors: true,
-                    },
-                    format,
-                ),
-                icm_store::RecallEngine::Legacy => cmd_recall(
-                    &store,
-                    emb_ref,
-                    &query,
-                    topic.as_deref(),
-                    limit,
-                    keyword.as_deref(),
-                    project.as_deref(),
-                    format,
-                ),
+                        keyword.as_deref(),
+                        project.as_deref(),
+                        format,
+                        reranker.as_ref(),
+                    ),
+                };
+            if res.is_ok() && show_concepts {
+                // A backend without memoirs simply has nothing to add.
+                if let Ok(items) = icm_core::concept_context(&store, &query, 3) {
+                    print!("{}", icm_core::format_concept_context(&items));
+                }
             }
+            res
         }
         Commands::List {
             topic,
@@ -2698,6 +2818,21 @@ fn main() -> Result<()> {
             min_cluster_size,
         } => cmd_extract_patterns(&store, &topic, memoir.as_deref(), min_cluster_size),
         Commands::Topics => cmd_topics(&store),
+        Commands::Topic { action } => match action {
+            TopicAction::Merge {
+                from,
+                into,
+                dry_run,
+                dedupe,
+                apply,
+            } => cmd_topic_merge(&store, &from, &into, dedupe, dry_run, apply),
+            TopicAction::Rename {
+                old,
+                new,
+                dry_run,
+                apply,
+            } => cmd_topic_rename(&store, &old, &new, dry_run, apply),
+        },
         Commands::Stats => cmd_stats(&store),
         Commands::ExtractPending {
             limit,
@@ -2821,6 +2956,7 @@ fn main() -> Result<()> {
                 cmd_memoir_create(&store, name, description)
             }
             MemoirCommands::List => cmd_memoir_list(&store),
+            MemoirCommands::Ontology { command } => cmd_memoir_ontology(&store, command),
             MemoirCommands::Show { name } => cmd_memoir_show(&store, &name),
             MemoirCommands::Delete { name } => cmd_memoir_delete(&store, &name),
             MemoirCommands::AddConcept {
@@ -2848,12 +2984,28 @@ fn main() -> Result<()> {
                 from,
                 to,
                 relation,
-            } => cmd_memoir_link(&store, &memoir, &from, &to, relation.into()),
+                source,
+            } => cmd_memoir_link(
+                &store,
+                &memoir,
+                &from,
+                &to,
+                relation.into(),
+                source.as_deref(),
+            ),
+            MemoirCommands::Unlink {
+                memoir,
+                from,
+                to,
+                relation,
+                hard,
+            } => cmd_memoir_unlink(&store, &memoir, &from, &to, relation.into(), hard),
             MemoirCommands::Inspect {
                 memoir,
                 name,
                 depth,
-            } => cmd_memoir_inspect(&store, &memoir, &name, depth),
+                history,
+            } => cmd_memoir_inspect(&store, &memoir, &name, depth, history),
             MemoirCommands::Export { memoir, format } => {
                 cmd_memoir_export(&store, &memoir, &format)
             }
@@ -3082,6 +3234,18 @@ fn main() -> Result<()> {
                             cfg.http.header_timeout_secs.max(1),
                         ),
                         max_concurrent: cfg.http.max_concurrent,
+                        aml: cfg.http.aml.then(|| crate::aml::AmlOptions {
+                            dir: match cfg.http.aml_dir.trim() {
+                                "" => directories::ProjectDirs::from("dev", "icm", "icm")
+                                    .map_or_else(
+                                        || PathBuf::from("aml"),
+                                        |d| d.data_dir().join("aml"),
+                                    ),
+                                dir => PathBuf::from(dir),
+                            },
+                            max_users: cfg.http.aml_max_users.max(1),
+                            max_body_bytes: cfg.http.aml_max_body_mb.max(1).saturating_mul(1 << 20),
+                        }),
                     },
                 );
             }
@@ -3480,6 +3644,7 @@ fn cmd_recall(
     keyword: Option<&str>,
     project: Option<&str>,
     format: recall_format::RecallFormat,
+    reranker: Option<&jev::Reranker>,
 ) -> Result<()> {
     // Auto-decay if >24h since last decay
     if let Err(e) = store.maybe_auto_decay() {
@@ -3507,12 +3672,31 @@ fn cmd_recall(
     // only at the very end (`expand_with_neighbors`'s `max_total`).
     let project_active = matches!(project, Some(p) if !p.is_empty());
     let filters_active = project_active || topic.is_some() || keyword.is_some();
-    let query_limit = recall_query_limit(limit, filters_active);
+    let mut query_limit = recall_query_limit(limit, filters_active);
+    // Reranking needs a wider pool to reorder (memsearch fetches 3x top_k).
+    if reranker.is_some() {
+        query_limit = query_limit.max(limit.saturating_mul(3));
+    }
 
     // Try hybrid search if embedder is available; fall back to FTS / keywords.
+    // Log each failure: the fallback has no scores, and without a log a
+    // broken embedder looks like a keyword-only setup.
     let scored: Option<Vec<(Memory, f32)>> = embedder
-        .and_then(|emb| emb.embed_query(query).ok())
-        .and_then(|query_emb| store.search_hybrid(query, &query_emb, query_limit).ok());
+        .and_then(|emb| {
+            emb.embed_query(query)
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "query embedding failed; recall uses keyword search")
+                })
+                .ok()
+        })
+        .and_then(|query_emb| {
+            store
+                .search_hybrid(query, &query_emb, query_limit)
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "hybrid search failed; recall uses keyword search")
+                })
+                .ok()
+        });
 
     let (mut results, has_score): (Vec<(Memory, Option<f32>)>, bool) = match scored {
         Some(scored) => {
@@ -3549,6 +3733,29 @@ fn cmd_recall(
 
     results.retain(&filter);
 
+    // Optional rerank: replace scores with the reranker's relevance
+    // probability and keep the top `limit` before graph expansion folds in
+    // neighbours.
+    let mut has_score = has_score;
+    if let Some(reranker) = reranker {
+        let docs: Vec<&str> = results.iter().map(|(m, _)| m.summary.as_str()).collect();
+        // A wider pool ranks differently: a failed rerank answers with the
+        // plain recall, not the head of the pool. Nothing has been
+        // recorded yet (access is counted once, below, on what is shown).
+        let Some((order, scores)) = rerank_order(reranker, query, &docs) else {
+            return cmd_recall(
+                store, embedder, query, topic, limit, keyword, project, format, None,
+            );
+        };
+        let mut slots: Vec<Option<(Memory, Option<f32>)>> = results.drain(..).map(Some).collect();
+        results = order
+            .into_iter()
+            .filter_map(|i| slots[i].take().map(|(m, _)| (m, Some(scores[i]))))
+            .collect();
+        has_score = true;
+        results.truncate(limit);
+    }
+
     // Graph-aware expansion: follow related_ids one hop and fold
     // neighbours back in (discounted ×0.5). Audit R13b: re-apply
     // project/topic/keyword filters after expansion since auto-link can
@@ -3560,6 +3767,7 @@ fn cmd_recall(
     let max_neighbors = (limit / 3).max(1);
     let expanded = store
         .expand_with_neighbors(&scored_for_expand, max_neighbors, 0.5, limit)
+        .inspect_err(|e| tracing::warn!(error = %e, "neighbor expansion failed during recall"))
         .unwrap_or(scored_for_expand);
 
     let mut final_results: Vec<(Memory, Option<f32>)> = if has_score {
@@ -3588,7 +3796,9 @@ fn cmd_recall(
     }
 
     let ids: Vec<&str> = final_results.iter().map(|(m, _)| m.id.as_str()).collect();
-    let _ = store.batch_update_access(&ids);
+    if let Err(e) = store.batch_update_access(&ids) {
+        tracing::warn!(error = %e, "access-count update failed during recall");
+    }
 
     let rendered = recall_format::render(&final_results, format)?;
     print!("{rendered}");
@@ -3601,22 +3811,66 @@ fn cmd_recall(
 fn cmd_recall_v2(
     store: &Store,
     embedder: Option<&dyn icm_core::Embedder>,
+    reranker: Option<&jev::Reranker>,
     request: &icm_store::RecallRequest<'_>,
     format: recall_format::RecallFormat,
 ) -> Result<()> {
-    print!("{}", render_recall_v2(store, embedder, request, format)?);
+    print!(
+        "{}",
+        render_recall_v2_reranked(store, embedder, reranker, request, format)?
+    );
     Ok(())
 }
 
+#[cfg(test)]
 fn render_recall_v2(
     store: &Store,
     embedder: Option<&dyn icm_core::Embedder>,
     request: &icm_store::RecallRequest<'_>,
     format: recall_format::RecallFormat,
 ) -> Result<String> {
+    render_recall_v2_reranked(store, embedder, None, request, format)
+}
+
+/// Score `docs` with `reranker`: their indices best first (stable, so ties
+/// keep the local order) and one score per doc. `None` when the request
+/// fails: recall then keeps its local order, with a warning, so a
+/// reranker that is down never takes `icm recall` with it.
+fn rerank_order(
+    reranker: &jev::Reranker,
+    query: &str,
+    docs: &[&str],
+) -> Option<(Vec<usize>, Vec<f32>)> {
+    match reranker.score(query, docs) {
+        Ok(scores) => {
+            let mut order: Vec<usize> = (0..scores.len()).collect();
+            order.sort_by(|&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            Some((order, scores))
+        }
+        Err(e) => {
+            eprintln!("warning: {e}; showing results without reranking");
+            None
+        }
+    }
+}
+
+fn render_recall_v2_reranked(
+    store: &Store,
+    embedder: Option<&dyn icm_core::Embedder>,
+    reranker: Option<&jev::Reranker>,
+    request: &icm_store::RecallRequest<'_>,
+    format: recall_format::RecallFormat,
+) -> Result<String> {
     // Same shape as the legacy path: a score only when an embedder took
     // part in the ranking (a keyword-only ranking has no similarity to
     // report), and a blank query finds nothing instead of failing.
+    if let Some(reranker) = reranker.filter(|_| !request.query.trim().is_empty()) {
+        return render_recall_v2_with_reranker(store, embedder, reranker, request, format);
+    }
     let with_score = embedder.is_some();
     let (results, raw): (Vec<(Memory, Option<f32>)>, Vec<icm_core::RawRelevance>) =
         if request.query.trim().is_empty() {
@@ -3639,6 +3893,81 @@ fn render_recall_v2(
         };
     // The detail renderer has no representation for "nothing": keep the
     // human banner there, like the legacy path (audit #185 H8).
+    if results.is_empty() && matches!(format, recall_format::RecallFormat::Detail) {
+        return Ok(format!("{MSG_NO_MEMORIES}\n"));
+    }
+    recall_format::render_with_raw(&results, &raw, format)
+}
+
+/// A recalled memory, its displayed score and its raw relevance.
+type RankedHit = ((Memory, Option<f32>), icm_core::RawRelevance);
+
+/// The v2 recall with a reranker: a pool of three times `limit` ranked by
+/// the engine without a budget, reordered by the reranker, cut to `limit`,
+/// then to the token budget. The budget is applied last because it depends
+/// on which memories the reranker keeps. The pool is read without
+/// bookkeeping: access is recorded once, only for the memories shown (on a
+/// failed rerank, by the plain recall that answers instead).
+fn render_recall_v2_with_reranker(
+    store: &Store,
+    embedder: Option<&dyn icm_core::Embedder>,
+    reranker: &jev::Reranker,
+    request: &icm_store::RecallRequest<'_>,
+    format: recall_format::RecallFormat,
+) -> Result<String> {
+    let mut pool_request = *request;
+    pool_request.limit = request.limit.saturating_mul(3);
+    pool_request.max_tokens = None;
+    if let Err(e) = store.maybe_auto_decay() {
+        tracing::warn!(error = %e, "auto-decay failed during recall");
+    }
+    let outcome = pool_request.run_read_only(store, embedder, &|_, _, _| 0)?;
+    let (mut results, mut raw): (Vec<(Memory, Option<f32>)>, Vec<icm_core::RawRelevance>) = outcome
+        .hits
+        .into_iter()
+        .map(|hit| {
+            (
+                (hit.memory, embedder.is_some().then_some(hit.score)),
+                hit.raw,
+            )
+        })
+        .unzip();
+
+    let docs: Vec<&str> = results.iter().map(|(m, _)| m.summary.as_str()).collect();
+    // A wider pool ranks slightly differently, so a failed rerank answers
+    // with the plain recall rather than the head of the pool.
+    let Some((order, scores)) = rerank_order(reranker, request.query, &docs) else {
+        return render_recall_v2_reranked(store, embedder, None, request, format);
+    };
+    let mut slots: Vec<Option<RankedHit>> = results.into_iter().zip(raw).map(Some).collect();
+    (results, raw) = order
+        .into_iter()
+        .filter_map(|i| slots[i].take().map(|((m, _), r)| ((m, Some(scores[i])), r)))
+        .unzip();
+    results.truncate(request.limit);
+    raw.truncate(request.limit);
+
+    if let Some(budget) = request.max_tokens {
+        let with_score = results.iter().any(|(_, s)| s.is_some());
+        let budget = budget.saturating_sub(recall_header_tokens(with_score, format));
+        let costs: Vec<usize> = results
+            .iter()
+            .zip(&raw)
+            .map(|((m, s), r)| rendered_recall_tokens_raw(m, *s, r, format))
+            .collect();
+        let kept = icm_core::select_within_budget(&costs, budget, request.limit).kept;
+        let mut slots: Vec<Option<RankedHit>> = results.into_iter().zip(raw).map(Some).collect();
+        (results, raw) = kept.into_iter().filter_map(|i| slots[i].take()).unzip();
+    }
+
+    // Best effort, like the plain recall's own bookkeeping.
+    let shown: Vec<&str> = results
+        .iter()
+        .take(icm_store::ACCESS_RECORD_MAX)
+        .map(|(m, _)| m.id.as_str())
+        .collect();
+    let _ = store.batch_update_access(&shown);
+
     if results.is_empty() && matches!(format, recall_format::RecallFormat::Detail) {
         return Ok(format!("{MSG_NO_MEMORIES}\n"));
     }
@@ -3702,6 +4031,9 @@ fn recall_header_tokens(with_score: bool, format: recall_format::RecallFormat) -
         with_score.then_some(0.0),
     )];
     let header_chars = recall_format::render(&probe, format)
+        .inspect_err(
+            |e| tracing::warn!(error = %e, "recall header render failed; budget counts no header"),
+        )
         .ok()
         .and_then(|body| body.split_once('\n').map(|(h, _)| h.chars().count()))
         .unwrap_or(0);
@@ -3951,7 +4283,13 @@ fn cmd_feedback_search(
     topic: Option<&str>,
     limit: usize,
 ) -> Result<()> {
-    let query_embedding = embedder.and_then(|emb| emb.embed_query(query).ok());
+    let query_embedding = embedder.and_then(|emb| {
+        emb.embed_query(query)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "query embedding failed; feedback search uses keyword search")
+            })
+            .ok()
+    });
     let results = store.search_feedback(query, query_embedding.as_deref(), topic, limit)?;
     if results.is_empty() {
         println!("No feedback found.");
@@ -4111,7 +4449,7 @@ fn cmd_transcript_list_sessions(store: &Store, project: Option<&str>, limit: usi
     println!("{}", "-".repeat(102));
     for s in sessions {
         let proj = s.project.as_deref().unwrap_or("-");
-        let short_id = if s.id.len() > 26 { &s.id[..26] } else { &s.id };
+        let short_id = truncate_at_char_boundary(&s.id, 26);
         println!(
             "{:<28} {:<14} {:<18} {:<20} {:<20}",
             short_id,
@@ -4199,7 +4537,7 @@ fn cmd_transcript_stats(store: &Store) -> Result<()> {
     if !s.top_sessions.is_empty() {
         println!("\nTop sessions:");
         for (sid, count) in &s.top_sessions {
-            let short = if sid.len() > 26 { &sid[..26] } else { sid };
+            let short = truncate_at_char_boundary(sid, 26);
             println!("  {short}  {count} msg");
         }
     }
@@ -5498,7 +5836,7 @@ fn cmd_hook_prompt(
     // `[recall]` was documented but never read: the hook always injected 5
     // memories, `enabled = false` included. It turns off the injection
     // only; the extraction below still runs.
-    if recall_cfg.enabled {
+    if recall_cfg.enabled && prompt_word_count(message) >= recall_cfg.min_prompt_words {
         let from_server = Some(recall_cfg.server_url.trim())
             .filter(|url| !url.is_empty())
             .and_then(|url| {
@@ -5507,7 +5845,7 @@ fn cmd_hook_prompt(
                     .and_then(|name| std::env::var(name).ok());
                 // The whole prompt, not the 200 bytes the keyword recall
                 // takes: the meaning is in the sentence.
-                extract::recall_context_from_server(
+                extract::recall_memories_from_server(
                     url,
                     token.as_deref(),
                     truncate_at_char_boundary(message, 2_000),
@@ -5516,12 +5854,27 @@ fn cmd_hook_prompt(
                     std::time::Duration::from_millis(recall_cfg.server_timeout_ms),
                 )
             });
-        let ctx = match from_server {
-            Some(ctx) => ctx,
-            None => extract::recall_context(store, query, project_filter, recall_cfg.limit)?,
+        let memories = match from_server {
+            Some(m) => m,
+            None => extract::recall_memories(store, query, project_filter, recall_cfg.limit)?,
         };
+        let seen_file = recall_cfg
+            .skip_seen
+            .then(|| seen_recall_path(&json))
+            .flatten();
+        let seen = seen_file.as_deref().map(read_seen_ids).unwrap_or_default();
+        let fresh: Vec<_> = memories
+            .into_iter()
+            .filter(|m| !seen.contains(&m.id))
+            .collect();
+        // Only the memories actually rendered: a paraphrase or a memory past
+        // the size cap left out now can still come on a later prompt.
+        let (ctx, ids) = extract::render_recall_context_with_ids(fresh);
         if !ctx.is_empty() {
             emit_hook_context(&ctx);
+            if let Some(path) = &seen_file {
+                record_seen_ids(path, &ids);
+            }
         }
     }
 
@@ -5566,6 +5919,113 @@ fn cmd_hook_prompt(
     }
 
     Ok(())
+}
+
+/// Words of a prompt, for `[recall] min_prompt_words`: whitespace-separated
+/// tokens with a letter or digit, except that every Han, Hiragana, Katakana
+/// or Hangul character counts as one word. Chinese and Japanese put no space
+/// between words and a Korean word is often two syllables, so "数据库迁移失败"
+/// (one token) or "배포 실패" (two) would otherwise get no recall.
+fn prompt_word_count(message: &str) -> usize {
+    message
+        .split_whitespace()
+        .map(|token| {
+            let cjk = token.chars().filter(|c| is_cjk(*c)).count();
+            let other = token.chars().any(|c| c.is_alphanumeric() && !is_cjk(c));
+            cjk + usize::from(other)
+        })
+        .sum()
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}'   // Hiragana, Katakana
+        | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+        | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{AC00}'..='\u{D7A3}' // Hangul syllables
+    )
+}
+
+/// Where the hook keeps the ids of the memories it injected in a session
+/// (one per line), or `None` without a usable `session_id`.
+fn seen_recall_path(json: &Value) -> Option<PathBuf> {
+    let id = json.get("session_id")?.as_str()?;
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(seen_recall_dir().join(id))
+}
+
+/// One directory per user under the temp dir: on a shared `/tmp`, another
+/// user's directory must not block this one, nor be readable by it.
+fn seen_recall_dir() -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: getuid has no precondition and cannot fail.
+    let name = format!("icm-hook-recall-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = String::from("icm-hook-recall");
+    std::env::temp_dir().join(name)
+}
+
+fn read_seen_ids(path: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Appends `ids` to the session's file. Files of sessions untouched for two
+/// days are removed on the way, so the directory stays small.
+fn record_seen_ids(path: &Path, ids: &[String]) {
+    use std::io::Write as _;
+    let Some(dir) = path.parent() else { return };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(dir).is_err() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        for e in entries.flatten() {
+            if e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < old)
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(
+            ids.iter()
+                .map(|i| format!("{i}\n"))
+                .collect::<String>()
+                .as_bytes(),
+        );
+    }
+}
+
+/// A session that starts, resumes, clears or compacts no longer holds the
+/// memories injected before: forget them so they can be recalled again.
+fn forget_seen_recall(stdin_json: &str) {
+    if let Some(path) = serde_json::from_str::<Value>(stdin_json)
+        .ok()
+        .as_ref()
+        .and_then(seen_recall_path)
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Output target for hook stdout. Different agent runtimes have
@@ -5653,6 +6113,7 @@ fn format_hook_context(ctx: &str, fmt: HookOutputFormat) -> String {
 /// the hook decides to suppress output (empty store, no matching memories).
 fn cmd_hook_start(store: &Store, max_tokens: usize) -> Result<()> {
     let input = read_stdin_utf8_lossy().unwrap_or_default();
+    forget_seen_recall(&input);
 
     let pack = build_hook_start_pack(store, &input, max_tokens)?;
     if pack.is_empty() {
@@ -5821,8 +6282,10 @@ fn cmd_code_areas(
             );
             println!("{}", "-".repeat(80));
             for r in &rows {
-                let proj = if r.project.len() > 20 {
-                    format!("{}…", &r.project[..19])
+                // Count chars, not bytes: `{:<20}` pads by chars, so a byte
+                // count cuts a short accented name that fits the column.
+                let proj = if r.project.chars().count() > 20 {
+                    format!("{}…", r.project.chars().take(19).collect::<String>())
                 } else {
                     r.project.clone()
                 };
@@ -5852,6 +6315,53 @@ fn cmd_topics(store: &Store) -> Result<()> {
         println!("{topic:<30} {count}");
     }
     Ok(())
+}
+
+fn cmd_topic_merge(
+    store: &Store,
+    from: &str,
+    into: &str,
+    dedupe: bool,
+    dry_run: bool,
+    apply: bool,
+) -> Result<()> {
+    if apply && dry_run {
+        bail!("--apply and --dry-run are mutually exclusive");
+    }
+    // Default is a preview: a bulk move is destructive and hard to reverse,
+    // so the caller opts in with --apply (same contract as `icm upgrade`).
+    let preview = !apply;
+    let stats = store.merge_topics(from, into, dedupe, preview)?;
+    print_topic_merge_stats("merge", from, into, &stats, preview);
+    Ok(())
+}
+
+fn cmd_topic_rename(store: &Store, old: &str, new: &str, dry_run: bool, apply: bool) -> Result<()> {
+    if apply && dry_run {
+        bail!("--apply and --dry-run are mutually exclusive");
+    }
+    let preview = !apply;
+    let stats = store.rename_topic(old, new, preview)?;
+    print_topic_merge_stats("rename", old, new, &stats, preview);
+    Ok(())
+}
+
+fn print_topic_merge_stats(
+    kind: &str,
+    from: &str,
+    into: &str,
+    stats: &TopicMergeStats,
+    preview: bool,
+) {
+    println!("Topic {kind}: {from} -> {into}");
+    println!("  scanned:           {}", stats.scanned);
+    println!("  moved:             {}", stats.moved);
+    println!("  duplicates skipped: {}", stats.duplicates_skipped);
+    println!("  target before:     {}", stats.target_before);
+    println!("  target after:      {}", stats.target_after);
+    if preview {
+        println!("(dry run — no changes made; pass --apply to execute)");
+    }
 }
 
 fn cmd_stats(store: &Store) -> Result<()> {
@@ -8911,6 +9421,23 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
 mod binary_in_path_tests {
     use super::*;
 
+    #[test]
+    fn prompt_word_count_counts_cjk_characters() {
+        assert_eq!(prompt_word_count("kubernetes ok"), 2);
+        assert_eq!(prompt_word_count("ok"), 1);
+        assert_eq!(prompt_word_count("  -- ?"), 0);
+        // No space between Chinese or Japanese words; Korean words are short.
+        assert_eq!(prompt_word_count("数据库迁移失败"), 7);
+        assert_eq!(prompt_word_count("デプロイ失敗"), 6);
+        assert_eq!(prompt_word_count("배포 실패"), 4);
+        assert_eq!(prompt_word_count("API失败"), 3);
+        // All three get recall with the default min_prompt_words = 3.
+        let min = config::RecallConfig::default().min_prompt_words;
+        for p in ["数据库迁移失败", "デプロイ失敗", "배포 실패"] {
+            assert!(prompt_word_count(p) >= min, "{p}");
+        }
+    }
+
     /// Issue #428: `binary_in_path` must find a real, definitely-installed
     /// binary. `cargo` itself is the safest choice — every CI job (and any
     /// dev machine running `cargo test`) has it on `$PATH` by construction,
@@ -11145,7 +11672,10 @@ fn cmd_recall_context(store: &Store, query: &str, limit: usize) -> Result<()> {
 fn detect_project() -> String {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
-        Err(_) => return "unknown".to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the cwd; project is \"unknown\"");
+            return "unknown".to_string();
+        }
     };
     let path_str = cwd.to_string_lossy();
     project_from_path(&path_str).unwrap_or_else(|| "unknown".to_string())
@@ -12946,6 +13476,110 @@ fn cmd_memoir_list(store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn cmd_memoir_ontology(store: &Store, command: OntologyCommands) -> Result<()> {
+    match command {
+        OntologyCommands::Set {
+            memoir,
+            types,
+            relations,
+            require_type,
+        } => {
+            let mut m = resolve_memoir(store, &memoir)?;
+            let relations = relations
+                .iter()
+                .map(|r| r.parse::<RelationRule>())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let ontology = Ontology {
+                types: types.into_iter().map(|t| t.trim().to_string()).collect(),
+                require_type,
+                relations,
+            };
+            if ontology.is_empty() {
+                bail!(
+                    "empty ontology: pass --types, --relations or --require-type (or use `clear`)"
+                );
+            }
+            m.ontology = Some(ontology.clone());
+            m.updated_at = chrono::Utc::now();
+            store.update_memoir(&m)?;
+            println!("Ontology set on memoir '{}'.", m.name);
+            print_ontology(&ontology);
+            let violations = memoir_ontology_violations(store, &m, &ontology)?;
+            if !violations.is_empty() {
+                println!(
+                    "\n{} existing row(s) break it (kept, fix or relabel them):",
+                    violations.len()
+                );
+                for v in &violations {
+                    println!("  - {v}");
+                }
+            }
+            Ok(())
+        }
+        OntologyCommands::Show { name } => {
+            let m = resolve_memoir(store, &name)?;
+            match &m.ontology {
+                Some(o) => print_ontology(o),
+                None => println!("Memoir '{}' has no ontology (free-form).", m.name),
+            }
+            Ok(())
+        }
+        OntologyCommands::Check { name } => {
+            let m = resolve_memoir(store, &name)?;
+            let Some(ontology) = m.ontology.clone() else {
+                println!("Memoir '{}' has no ontology (free-form).", m.name);
+                return Ok(());
+            };
+            let violations = memoir_ontology_violations(store, &m, &ontology)?;
+            if violations.is_empty() {
+                println!("Memoir '{}' conforms to its ontology.", m.name);
+                return Ok(());
+            }
+            for v in &violations {
+                println!("{v}");
+            }
+            std::process::exit(1);
+        }
+        OntologyCommands::Clear { name } => {
+            let mut m = resolve_memoir(store, &name)?;
+            m.ontology = None;
+            m.updated_at = chrono::Utc::now();
+            store.update_memoir(&m)?;
+            println!("Ontology removed from memoir '{}'.", m.name);
+            Ok(())
+        }
+    }
+}
+
+fn memoir_ontology_violations(
+    store: &Store,
+    memoir: &Memoir,
+    ontology: &Ontology,
+) -> Result<Vec<String>> {
+    let concepts = store.list_concepts(&memoir.id)?;
+    let links = store.get_links_for_memoir(&memoir.id)?;
+    Ok(icm_core::ontology_violations(ontology, &concepts, &links))
+}
+
+fn print_ontology(o: &Ontology) {
+    let types = if o.types.is_empty() {
+        "(any)".to_string()
+    } else {
+        o.types.join(", ")
+    };
+    println!("  types:        {types}");
+    println!("  require type: {}", o.require_type);
+    if o.relations.is_empty() {
+        println!("  relations:    (any)");
+    } else {
+        println!("  relations:");
+        for r in &o.relations {
+            println!("    {r}");
+        }
+    }
+}
+
 fn cmd_memoir_show(store: &Store, name: &str) -> Result<()> {
     let memoir = resolve_memoir(store, name)?;
     let stats = store.memoir_stats(&memoir.id)?;
@@ -13116,6 +13750,7 @@ fn cmd_memoir_link(
     from_name: &str,
     to_name: &str,
     relation: Relation,
+    source: Option<&str>,
 ) -> Result<()> {
     let memoir = resolve_memoir(store, memoir_name)?;
 
@@ -13126,9 +13761,42 @@ fn cmd_memoir_link(
         .get_concept_by_name(&memoir.id, to_name)?
         .ok_or_else(|| anyhow::anyhow!("concept not found: {to_name}"))?;
 
-    let link = ConceptLink::new(from.id, to.id, relation);
+    let mut link = ConceptLink::new(from.id, to.id, relation);
+    if let Some(src) = source {
+        link = link.with_source(src);
+    }
     let id = store.add_link(link)?;
     println!("Linked: {from_name} --{relation}--> {to_name} ({id})");
+    Ok(())
+}
+
+fn cmd_memoir_unlink(
+    store: &Store,
+    memoir_name: &str,
+    from_name: &str,
+    to_name: &str,
+    relation: Relation,
+    hard: bool,
+) -> Result<()> {
+    let memoir = resolve_memoir(store, memoir_name)?;
+    let from = store
+        .get_concept_by_name(&memoir.id, from_name)?
+        .ok_or_else(|| anyhow::anyhow!("concept not found: {from_name}"))?;
+    let to = store
+        .get_concept_by_name(&memoir.id, to_name)?
+        .ok_or_else(|| anyhow::anyhow!("concept not found: {to_name}"))?;
+    let link = store
+        .get_links_from(&from.id)?
+        .into_iter()
+        .find(|l| l.target_id == to.id && l.relation == relation)
+        .ok_or_else(|| anyhow::anyhow!("no active link {from_name} --{relation}--> {to_name}"))?;
+    if hard {
+        store.delete_link(&link.id)?;
+        println!("Deleted: {from_name} --{relation}--> {to_name}");
+    } else {
+        store.invalidate_link(&link.id)?;
+        println!("Invalidated: {from_name} --{relation}--> {to_name} (kept as history)");
+    }
     Ok(())
 }
 
@@ -13137,6 +13805,7 @@ fn cmd_memoir_inspect(
     memoir_name: &str,
     concept_name: &str,
     depth: usize,
+    history: bool,
 ) -> Result<()> {
     let memoir = resolve_memoir(store, memoir_name)?;
     let concept = store
@@ -13144,6 +13813,11 @@ fn cmd_memoir_inspect(
         .ok_or_else(|| anyhow::anyhow!("concept not found: {concept_name}"))?;
 
     print_concept(&concept);
+    print_concept_facts(store, &concept);
+
+    if history {
+        print_link_history(store, &concept)?;
+    }
 
     let (neighbors, links) = store.get_neighborhood(&concept.id, depth)?;
 
@@ -13164,9 +13838,52 @@ fn cmd_memoir_inspect(
             .find(|c| c.id == link.target_id)
             .map(|c| c.name.as_str())
             .unwrap_or("?");
-        println!("    {src_name} --{}--> {tgt_name}", link.relation);
+        let src = link
+            .source
+            .as_deref()
+            .map(|s| format!("  [{s}]"))
+            .unwrap_or_default();
+        println!("    {src_name} --{}--> {tgt_name}{src}", link.relation);
     }
 
+    Ok(())
+}
+
+fn print_link_history(store: &Store, concept: &Concept) -> Result<()> {
+    let history = store.get_link_history(&concept.id)?;
+    if history.is_empty() {
+        return Ok(());
+    }
+    let name_of = |id: &str| -> String {
+        if id == concept.id {
+            return concept.name.clone();
+        }
+        store
+            .get_concept(id)
+            .ok()
+            .flatten()
+            .map(|c| c.name)
+            .unwrap_or_else(|| "?".to_string())
+    };
+    println!("  Link history:");
+    for l in &history {
+        let until = match l.invalidated_at {
+            Some(t) => format!(" until {}", format_local(&t, "%Y-%m-%d %H:%M")),
+            None => " (active)".to_string(),
+        };
+        let src = l
+            .source
+            .as_deref()
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        println!(
+            "    {} --{}--> {}  since {}{until}{src}",
+            name_of(&l.source_id),
+            l.relation,
+            name_of(&l.target_id),
+            format_local(&l.created_at, "%Y-%m-%d %H:%M"),
+        );
+    }
     Ok(())
 }
 
@@ -13374,7 +14091,7 @@ fn cmd_memoir_distill(store: &Store, from_topic: &str, into_name: &str) -> Resul
         let concept_name = if !mem.keywords.is_empty() {
             mem.keywords[0].clone()
         } else {
-            format!("{}-{}", from_topic, &mem.id[..8])
+            format!("{}-{}", from_topic, truncate_at_char_boundary(&mem.id, 8))
         };
 
         if store
@@ -13411,6 +14128,29 @@ fn cmd_memoir_distill(store: &Store, from_topic: &str, into_name: &str) -> Resul
 // Display helpers
 // ---------------------------------------------------------------------------
 
+/// Exact attributes of the concept from the facts layer (`icm facts`), found
+/// through its `entity:` labels or its name. Silent when there are none or
+/// when the backend has no facts layer.
+fn print_concept_facts(store: &Store, concept: &Concept) {
+    let facts = match icm_core::concept_facts(store, concept) {
+        Ok(facts) => facts,
+        // A backend without a facts layer: nothing to show, nothing wrong.
+        Err(icm_core::IcmError::Unsupported(_)) => return,
+        Err(e) => {
+            tracing::warn!(concept = %concept.name, error = %e, "memoir inspect: facts lookup failed");
+            return;
+        }
+    };
+    if facts.is_empty() {
+        return;
+    }
+    println!("  Facts:");
+    for f in &facts {
+        println!("    {}.{} = {}  [{}]", f.entity, f.key, f.value, f.source);
+    }
+    println!();
+}
+
 fn print_concept(c: &Concept) {
     println!("--- {} ---", c.name);
     println!("  id:         {}", c.id);
@@ -13440,6 +14180,67 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", truncate_at_char_boundary(s, max.saturating_sub(3)))
+    }
+}
+
+/// The display views cut strings for their columns. A multi-byte char at
+/// the cut, or a string shorter than the cut, panicked with a byte slice.
+#[cfg(test)]
+mod display_cut_tests {
+    use super::*;
+    use icm_core::{Role, TranscriptStore};
+
+    /// `é` takes bytes 25..27, so a byte cut at 26 lands inside it.
+    const ID_WIDE_AT_26: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaéb";
+
+    #[test]
+    fn transcript_views_accept_a_multibyte_session_id() {
+        let store = Store::in_memory().unwrap();
+        store
+            .ensure_session(ID_WIDE_AT_26, "demo", None, None)
+            .unwrap();
+        store
+            .record_message(ID_WIDE_AT_26, Role::User, "hi", None, None, None)
+            .unwrap();
+        cmd_transcript_list_sessions(&store, None, 10).unwrap();
+        cmd_transcript_stats(&store).unwrap();
+    }
+
+    #[test]
+    fn code_areas_table_accepts_a_multibyte_project_name() {
+        let store = Store::in_memory().unwrap();
+        // `é` takes bytes 18..20, so a byte cut at 19 lands inside it.
+        let project = "aaaaaaaaaaaaaaaaaaébb";
+        store
+            .upsert_code_area(project, "/x/y.rs", None, None, None)
+            .unwrap();
+        cmd_code_areas(
+            &store,
+            None,
+            Some(project),
+            None,
+            10,
+            CodeAreasFormat::Table,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn memoir_distill_accepts_a_short_multibyte_memory_id() {
+        let store = Store::in_memory().unwrap();
+        // Import keeps the id of the export file, so it can be any string.
+        let mut memory = Memory::new("t".into(), "no keywords".into(), Importance::Medium);
+        memory.id = "é".into();
+        store.store(memory).unwrap();
+        cmd_memoir_create(&store, "demo".into(), String::new()).unwrap();
+        cmd_memoir_distill(&store, "t", "demo").unwrap();
+        let memoir = store.get_memoir_by_name("demo").unwrap().unwrap();
+        assert!(
+            store
+                .get_concept_by_name(&memoir.id, "t-é")
+                .unwrap()
+                .is_some()
+        );
     }
 }
 
@@ -14038,20 +14839,28 @@ mod hook_start_tests {
             vec!["init"],
             vec!["config", "user.email", "test@test.com"],
             vec!["config", "user.name", "Test"],
+            // Isolate the fixture from global git config: `commit.gpgsign`
+            // with no usable key fails the commit, and a global
+            // `core.hooksPath` would run the user's hooks. The hooks path
+            // points at a directory that does not exist.
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["config", "core.hooksPath", "no-hooks"],
             vec!["commit", "--allow-empty", "-m", "init"],
         ] {
-            std::process::Command::new("git")
+            let out = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(&main_repo)
                 .output()
                 .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
         }
         let worktree = base.path().join("w1");
-        std::process::Command::new("git")
+        let out = std::process::Command::new("git")
             .args(["worktree", "add", "--detach", worktree.to_str().unwrap()])
             .current_dir(&main_repo)
             .output()
             .unwrap();
+        assert!(out.status.success(), "git worktree add failed: {out:?}");
         (base, worktree)
     }
 
@@ -18298,7 +19107,7 @@ mod cmd_memoir_tests {
         make_memoir(&s, "m");
         add_concept(&s, "m", "source", "src def");
         add_concept(&s, "m", "target", "tgt def");
-        cmd_memoir_link(&s, "m", "source", "target", Relation::DependsOn).unwrap();
+        cmd_memoir_link(&s, "m", "source", "target", Relation::DependsOn, None).unwrap();
 
         let mid = memoir_id(&s, "m");
         let src = s.get_concept_by_name(&mid, "source").unwrap().unwrap();
@@ -18322,7 +19131,8 @@ mod cmd_memoir_tests {
         let s = store();
         make_memoir(&s, "m");
         add_concept(&s, "m", "target", "def");
-        let err = cmd_memoir_link(&s, "m", "no-such", "target", Relation::RelatedTo).unwrap_err();
+        let err =
+            cmd_memoir_link(&s, "m", "no-such", "target", Relation::RelatedTo, None).unwrap_err();
         assert!(err.to_string().contains("concept not found"), "got: {err}");
     }
 
@@ -18332,7 +19142,8 @@ mod cmd_memoir_tests {
         let s = store();
         make_memoir(&s, "m");
         add_concept(&s, "m", "source", "def");
-        let err = cmd_memoir_link(&s, "m", "source", "no-such", Relation::RelatedTo).unwrap_err();
+        let err =
+            cmd_memoir_link(&s, "m", "source", "no-such", Relation::RelatedTo, None).unwrap_err();
         assert!(err.to_string().contains("concept not found"), "got: {err}");
     }
 
@@ -18585,6 +19396,7 @@ mod cmd_memoir_tests {
             from,
             to,
             relation,
+            ..
         } = command
         else {
             panic!("expected Link");
@@ -19203,6 +20015,30 @@ mod embedding_guard_tests {
         assert_eq!(state(&db).model, None);
     }
 
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn load_known_embedder_accepts_quantized_variants_and_rejects_unknown() {
+        use icm_core::Embedder as _;
+
+        assert!(load_known_embedder("vendor/does-not-exist").is_none());
+
+        for (model, expected_dims) in [
+            ("EmbeddingGemma300MQ4", 768),
+            ("embeddinggemma300mq4", 768),
+            ("SnowflakeArcticEmbedXSQ", 384),
+            ("AllMiniLML12V2Q", 384),
+            ("intfloat/multilingual-e5-small", 384),
+        ] {
+            let embedder = load_known_embedder(model)
+                .unwrap_or_else(|| panic!("expected {model} to be recognized"));
+            assert_eq!(
+                embedder.dimensions(),
+                expected_dims,
+                "unexpected dims for {model}"
+            );
+        }
+    }
+
     /// The incident: a database embedded at 768 dimensions by a previous
     /// release (no model recorded), run by a binary whose default model
     /// has 1024.
@@ -19247,6 +20083,7 @@ mod embedding_guard_tests {
                 None,
                 None,
                 recall_format::RecallFormat::Toon,
+                None,
             )
             .unwrap();
             let cfg = config::Config::default();

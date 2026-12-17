@@ -3,10 +3,10 @@ use serde_json::{Value, json};
 
 use icm_core::{
     AutoLinkOptions, Concept, ConceptLink, DEDUP_SIMILARITY_THRESHOLD, Embedder, Feedback,
-    FeedbackStore, Label, MSG_NO_MEMORIES, Memoir, MemoirStore, Memory, MemoryStore, Relation,
-    WakeUpFormat, WakeUpOptions, add_backrefs, auto_link_memory, build_wake_up,
-    find_similar_memory, format_local, is_preference_topic, keyword_matches, project_matches,
-    topic_matches,
+    FeedbackStore, Label, MSG_NO_MEMORIES, Memoir, MemoirStore, Memory, MemoryStore, Ontology,
+    Relation, RelationRule, WakeUpFormat, WakeUpOptions, add_backrefs, auto_link_memory,
+    build_wake_up, find_similar_memory, format_local, is_preference_topic, keyword_matches,
+    project_matches, topic_matches,
 };
 use icm_store::{RecallEngine, RecallRequest, Store};
 
@@ -216,6 +216,11 @@ pub fn tool_definitions(has_embedder: bool) -> Value {
                         "enum": ["text", "json"],
                         "default": "text",
                         "description": "Output shape. `json` returns an array of records with `id`, `topic`, `summary`, `importance`, `weight`, `keywords`, `related_ids` and timestamps, for clients that parse the result"
+                    },
+                    "concepts": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also append the memoir concepts the query is about (up to 3), with their typed relations (depends_on, caused_by...). Text format only."
                     }
                 },
                 "required": ["query"]
@@ -404,6 +409,33 @@ pub fn tool_definitions(has_embedder: bool) -> Value {
             }
         }),
         json!({
+            "name": "icm_memoir_set_ontology",
+            "description": "Attach a schema to a memoir so every agent uses the same vocabulary: the allowed concept types (carried by `type:<name>` labels) and the relations allowed between them (`from:relation:to`, `*` = any type). Later concepts and links that break it are rejected. Existing rows that break it are listed, not deleted. Pass clear=true to make the memoir free-form again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memoir": { "type": "string", "description": "Memoir name" },
+                    "types": {
+                        "type": "array", "items": { "type": "string" },
+                        "description": "Allowed concept types, e.g. [\"service\", \"incident\", \"deploy\"]. Empty = any."
+                    },
+                    "relations": {
+                        "type": "array", "items": { "type": "string" },
+                        "description": "Allowed relations: 'relation' or 'from:relation:to', e.g. ['incident:caused_by:deploy', '*:depends_on:service']. Empty = any."
+                    },
+                    "require_type": {
+                        "type": "boolean", "default": false,
+                        "description": "Every concept must carry a type: label"
+                    },
+                    "clear": {
+                        "type": "boolean", "default": false,
+                        "description": "Remove the ontology instead of setting one"
+                    }
+                },
+                "required": ["memoir"]
+            }
+        }),
+        json!({
             "name": "icm_memoir_list",
             "description": "List all memoirs with their concept counts.",
             "inputSchema": {
@@ -522,7 +554,30 @@ pub fn tool_definitions(has_embedder: bool) -> Value {
                         "type": "string",
                         "enum": ["part_of", "depends_on", "related_to", "contradicts", "refines", "alternative_to", "caused_by", "instance_of", "superseded_by"],
                         "description": "Relation type"
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Where the link comes from (e.g. 'user', 'pr:42', 'memory:<id>', 'session:<id>')"
                     }
+                },
+                "required": ["memoir", "from", "to", "relation"]
+            }
+        }),
+        json!({
+            "name": "icm_memoir_unlink",
+            "description": "Mark a link between two concepts as no longer true. By default it is kept as history (visible in icm_memoir_inspect with history=true) and ignored by traversal and stats; hard=true deletes it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memoir": { "type": "string", "description": "Memoir name" },
+                    "from": { "type": "string", "description": "Source concept name" },
+                    "to": { "type": "string", "description": "Target concept name" },
+                    "relation": {
+                        "type": "string",
+                        "enum": ["part_of", "depends_on", "related_to", "contradicts", "refines", "alternative_to", "caused_by", "instance_of", "superseded_by"],
+                        "description": "Relation type"
+                    },
+                    "hard": { "type": "boolean", "default": false, "description": "Delete instead of invalidating" }
                 },
                 "required": ["memoir", "from", "to", "relation"]
             }
@@ -545,6 +600,11 @@ pub fn tool_definitions(has_embedder: bool) -> Value {
                         "type": "integer",
                         "default": 1,
                         "description": "BFS depth"
+                    },
+                    "history": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also list every link the concept ever had, with since/until dates and source"
                     }
                 },
                 "required": ["memoir", "name"]
@@ -893,6 +953,8 @@ pub fn call_tool_with_config(
         "icm_memoir_search" => tool_memoir_search(store, args),
         "icm_memoir_search_all" => tool_memoir_search_all(store, args),
         "icm_memoir_link" => tool_memoir_link(store, args),
+        "icm_memoir_unlink" => tool_memoir_unlink(store, args),
+        "icm_memoir_set_ontology" => tool_memoir_set_ontology(store, args),
         "icm_memoir_inspect" => tool_memoir_inspect(store, args),
         "icm_memoir_export" => tool_memoir_export(store, args),
         // Learn tool
@@ -1069,9 +1131,35 @@ fn project_scope(args: &Value) -> Option<String> {
     match get_str(args, "project") {
         Some("") => None,
         Some(p) => Some(p.to_string()),
-        None => std::env::current_dir()
-            .ok()
-            .and_then(|p| icm_core::project::project_from_path(&p.to_string_lossy())),
+        // Both failures turn the project filter off. Log the cause one time
+        // per process: the cwd does not change, and a server launched from
+        // `/` (a GUI client) would otherwise warn on every call.
+        None => {
+            static CWD_WARNED: std::sync::Once = std::sync::Once::new();
+            match std::env::current_dir() {
+                Ok(cwd) => {
+                    let project = icm_core::project::project_from_path(&cwd.to_string_lossy());
+                    if project.is_none() {
+                        CWD_WARNED.call_once(|| {
+                            tracing::warn!(
+                                cwd = %cwd.display(),
+                                "no project found for the server cwd; project filter off"
+                            )
+                        });
+                    }
+                    project
+                }
+                Err(e) => {
+                    CWD_WARNED.call_once(|| {
+                        tracing::warn!(
+                            error = %e,
+                            "cannot read the server cwd; project filter off"
+                        )
+                    });
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -1511,7 +1599,55 @@ fn tool_recall(
         Ok(engine) => engine,
         Err(e) => return ToolResult::error(format!("{e}")),
     };
-    tool_recall_on(store, embedder, args, compact, engine, max_tokens)
+    let mut result = tool_recall_on(store, embedder, args, compact, engine, max_tokens);
+    append_concept_context(store, args, &mut result);
+    result
+}
+
+/// Most memoir concepts a recall with `concepts: true` appends.
+const RECALL_CONCEPTS: usize = 3;
+
+/// `concepts: true` on a text recall: append the memoir concepts the query
+/// is about, with their direct relations. Off by default so the recall
+/// output, and its token cost, do not change for existing callers. A JSON
+/// recall is left untouched (its body is a bare array).
+fn append_concept_context(store: &Store, args: &Value, result: &mut ToolResult) {
+    let wanted = args
+        .get("concepts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !wanted || result.is_error || !matches!(output_format(args), Ok(OutputFormat::Text)) {
+        return;
+    }
+    let query: Vec<&str> = get_str(args, "query")
+        .into_iter()
+        .chain(
+            args.get("queries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .collect();
+    let items = match icm_core::concept_context(store, &query.join(" "), RECALL_CONCEPTS) {
+        Ok(items) => items,
+        // A backend without memoirs, or no concept FTS yet: recall stands alone.
+        Err(e) => {
+            tracing::debug!(error = %e, "recall: no concept context");
+            return;
+        }
+    };
+    let extra = icm_core::format_concept_context(&items);
+    if extra.is_empty() {
+        return;
+    }
+    if let Some(first) = result.content.first_mut() {
+        if first.text == MSG_NO_MEMORIES {
+            first.text = extra.trim_start().to_string();
+        } else {
+            first.text.push_str(&extra);
+        }
+    }
 }
 
 /// Most queries one `icm_memory_recall` call ranks (the schema's maxItems).
@@ -1613,10 +1749,18 @@ fn tool_recall_on(
         limit
     };
 
-    // Try hybrid search if embedder is available
+    // Try hybrid search if embedder is available. Both failures fall back to
+    // keyword search below, which has no scores; log them so a missing score
+    // has a visible cause.
     if let Some(emb) = embedder
-        && let Ok(query_emb) = emb.embed_query(query)
-        && let Ok(results) = store.search_hybrid(query, &query_emb, query_limit)
+        && let Ok(query_emb) = emb.embed_query(query).inspect_err(
+            |e| tracing::warn!(error = %e, "query embedding failed; recall uses keyword search"),
+        )
+        && let Ok(results) = store
+            .search_hybrid(query, &query_emb, query_limit)
+            .inspect_err(
+                |e| tracing::warn!(error = %e, "hybrid search failed; recall uses keyword search"),
+            )
     {
         let mut scored_results = results;
         scored_results.retain(|(m, _)| project_filter(m));
@@ -1640,6 +1784,7 @@ fn tool_recall_on(
         let max_neighbors = (query_limit / 3).max(1);
         let mut expanded = store
             .expand_with_neighbors(&scored_results, max_neighbors, 0.5, query_limit)
+            .inspect_err(|e| tracing::warn!(error = %e, "neighbor expansion failed during recall"))
             .unwrap_or(scored_results);
         expanded.retain(|(m, _)| project_filter(m));
         if let Some(t) = topic {
@@ -1652,7 +1797,9 @@ fn tool_recall_on(
 
         // Batch update access counts (includes expanded neighbors)
         let ids: Vec<&str> = expanded.iter().map(|(m, _)| m.id.as_str()).collect();
-        let _ = store.batch_update_access(&ids);
+        if let Err(e) = store.batch_update_access(&ids) {
+            tracing::warn!(error = %e, "access-count update failed during recall");
+        }
 
         if expanded.is_empty() {
             return ToolResult::text(no_memories(format));
@@ -1695,6 +1842,7 @@ fn tool_recall_on(
     let max_neighbors = (limit / 3).max(1);
     let mut expanded = store
         .expand_with_neighbors(&scored, max_neighbors, 0.5, limit)
+        .inspect_err(|e| tracing::warn!(error = %e, "neighbor expansion failed during recall"))
         .unwrap_or(scored);
     expanded.retain(|(m, _)| project_filter(m));
     if let Some(t) = topic {
@@ -1706,7 +1854,9 @@ fn tool_recall_on(
 
     // Batch update access counts (includes expanded neighbors)
     let ids: Vec<&str> = expanded.iter().map(|(m, _)| m.id.as_str()).collect();
-    let _ = store.batch_update_access(&ids);
+    if let Err(e) = store.batch_update_access(&ids) {
+        tracing::warn!(error = %e, "access-count update failed during recall");
+    }
 
     if expanded.is_empty() {
         return ToolResult::text(no_memories(format));
@@ -1903,7 +2053,9 @@ fn tool_related(store: &Store, args: &Value, compact: bool) -> ToolResult {
 
     // Following a link is a read of the memory, as in recall.
     let found_ids: Vec<&str> = found.iter().map(|(m, _)| m.id.as_str()).collect();
-    let _ = store.batch_update_access(&found_ids);
+    if let Err(e) = store.batch_update_access(&found_ids) {
+        tracing::warn!(error = %e, "access-count update failed during related walk");
+    }
 
     ToolResult::text(match format {
         OutputFormat::Json => Value::Array(
@@ -2477,6 +2629,96 @@ fn tool_memoir_create(store: &Store, args: &Value) -> ToolResult {
     }
 }
 
+fn str_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tool_memoir_set_ontology(store: &Store, args: &Value) -> ToolResult {
+    let Some(name) = get_str(args, "memoir") else {
+        return ToolResult::error("missing required field: memoir".into());
+    };
+    let mut memoir = match resolve_memoir(store, name) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ontology = if clear {
+        None
+    } else {
+        let relations = match str_list(args, "relations")
+            .iter()
+            .map(|r| r.parse::<RelationRule>())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e),
+        };
+        let o = Ontology {
+            types: str_list(args, "types"),
+            require_type: args
+                .get("require_type")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            relations,
+        };
+        if o.is_empty() {
+            return ToolResult::error(
+                "empty ontology: pass types, relations or require_type (or clear=true)".into(),
+            );
+        }
+        Some(o)
+    };
+    memoir.ontology = ontology.clone();
+    memoir.updated_at = chrono::Utc::now();
+    if let Err(e) = store.update_memoir(&memoir) {
+        return ToolResult::error(format!("failed to update memoir: {e}"));
+    }
+    let Some(ontology) = ontology else {
+        return ToolResult::text(format!("Ontology removed from memoir '{name}'."));
+    };
+    let mut out = format!(
+        "Ontology set on memoir '{name}'.\n{}",
+        format_ontology(&ontology)
+    );
+    let violations = match (
+        store.list_concepts(&memoir.id),
+        store.get_links_for_memoir(&memoir.id),
+    ) {
+        (Ok(c), Ok(l)) => icm_core::ontology_violations(&ontology, &c, &l),
+        _ => Vec::new(),
+    };
+    if !violations.is_empty() {
+        out.push_str(&format!(
+            "{} existing row(s) break it (kept):\n",
+            violations.len()
+        ));
+        for v in &violations {
+            out.push_str(&format!("  - {v}\n"));
+        }
+    }
+    ToolResult::text(out)
+}
+
+fn format_ontology(o: &Ontology) -> String {
+    let any = |empty: bool, s: String| if empty { "(any)".to_string() } else { s };
+    let rels: Vec<String> = o.relations.iter().map(|r| r.to_string()).collect();
+    format!(
+        "Ontology: types={} require_type={} relations={}\n",
+        any(o.types.is_empty(), o.types.join(", ")),
+        o.require_type,
+        any(rels.is_empty(), rels.join(", "))
+    )
+}
+
 fn tool_memoir_list(store: &Store) -> ToolResult {
     let memoirs = match store.list_memoirs() {
         Ok(m) => m,
@@ -2526,6 +2768,9 @@ fn tool_memoir_show(store: &Store, args: &Value) -> ToolResult {
         stats.total_links,
         stats.avg_confidence
     );
+    if let Some(o) = &memoir.ontology {
+        output.push_str(&format_ontology(o));
+    }
 
     if !stats.label_counts.is_empty() {
         output.push_str("Labels:\n");
@@ -2727,8 +2972,10 @@ fn tool_memoir_search_all(store: &Store, args: &Value) -> ToolResult {
     }
 
     // Group by memoir for readable output
+    // Without the memoir list the hits still show, with "?" as the name.
     let memoirs: std::collections::HashMap<String, String> = store
         .list_memoirs()
+        .inspect_err(|e| tracing::warn!(error = %e, "list memoirs failed; memoir names unknown"))
         .unwrap_or_default()
         .into_iter()
         .map(|m| (m.id.clone(), m.name))
@@ -2751,54 +2998,76 @@ fn tool_memoir_search_all(store: &Store, args: &Value) -> ToolResult {
     ToolResult::text(output)
 }
 
+/// Resolves the `memoir`, `from`, `to` and `relation` arguments shared by
+/// the link and unlink tools.
+fn resolve_link_args(
+    store: &Store,
+    args: &Value,
+) -> Result<(Concept, Concept, Relation), ToolResult> {
+    let field = |key: &str| {
+        get_str(args, key)
+            .ok_or_else(|| ToolResult::error(format!("missing required field: {key}")))
+    };
+    let (memoir_name, from_name, to_name) = (field("memoir")?, field("from")?, field("to")?);
+    // `Relation::from_str`'s error already reads "invalid relation: <value>"
+    // — re-prefixing here doubled it.
+    let relation: Relation = field("relation")?.parse().map_err(ToolResult::error)?;
+    let memoir = resolve_memoir(store, memoir_name)?;
+    let concept = |name: &str| match store.get_concept_by_name(&memoir.id, name) {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(ToolResult::error(format!("concept not found: {name}"))),
+        Err(e) => Err(ToolResult::error(format!("db error: {e}"))),
+    };
+    Ok((concept(from_name)?, concept(to_name)?, relation))
+}
+
 fn tool_memoir_link(store: &Store, args: &Value) -> ToolResult {
-    let memoir_name = match get_str(args, "memoir") {
-        Some(n) => n,
-        None => return ToolResult::error("missing required field: memoir".into()),
-    };
-    let from_name = match get_str(args, "from") {
-        Some(n) => n,
-        None => return ToolResult::error("missing required field: from".into()),
-    };
-    let to_name = match get_str(args, "to") {
-        Some(n) => n,
-        None => return ToolResult::error("missing required field: to".into()),
-    };
-    let relation_str = match get_str(args, "relation") {
-        Some(r) => r,
-        None => return ToolResult::error("missing required field: relation".into()),
-    };
-
-    let relation: Relation = match relation_str.parse() {
-        Ok(r) => r,
-        // `Relation::from_str`'s error already reads "invalid relation:
-        // <value>" — re-prefixing here doubled it to "invalid relation:
-        // invalid relation: <value>".
-        Err(e) => return ToolResult::error(e),
-    };
-
-    let memoir = match resolve_memoir(store, memoir_name) {
-        Ok(m) => m,
+    let (from, to, relation) = match resolve_link_args(store, args) {
+        Ok(v) => v,
         Err(e) => return e,
     };
-
-    let from = match store.get_concept_by_name(&memoir.id, from_name) {
-        Ok(Some(c)) => c,
-        Ok(None) => return ToolResult::error(format!("concept not found: {from_name}")),
-        Err(e) => return ToolResult::error(format!("db error: {e}")),
-    };
-    let to = match store.get_concept_by_name(&memoir.id, to_name) {
-        Ok(Some(c)) => c,
-        Ok(None) => return ToolResult::error(format!("concept not found: {to_name}")),
-        Err(e) => return ToolResult::error(format!("db error: {e}")),
-    };
-
-    let link = ConceptLink::new(from.id, to.id, relation);
+    let mut link = ConceptLink::new(from.id, to.id, relation);
+    if let Some(src) = get_str(args, "source") {
+        link = link.with_source(src);
+    }
     match store.add_link(link) {
         Ok(id) => ToolResult::text(format!(
-            "Linked: {from_name} --{relation}--> {to_name} ({id})"
+            "Linked: {} --{relation}--> {} ({id})",
+            from.name, to.name
         )),
         Err(e) => ToolResult::error(format!("failed to link: {e}")),
+    }
+}
+
+fn tool_memoir_unlink(store: &Store, args: &Value) -> ToolResult {
+    let (from, to, relation) = match resolve_link_args(store, args) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let link = match store.get_links_from(&from.id) {
+        Ok(links) => links
+            .into_iter()
+            .find(|l| l.target_id == to.id && l.relation == relation),
+        Err(e) => return ToolResult::error(format!("db error: {e}")),
+    };
+    let Some(link) = link else {
+        return ToolResult::error(format!(
+            "no active link {} --{relation}--> {}",
+            from.name, to.name
+        ));
+    };
+    let hard = args.get("hard").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (res, verb) = if hard {
+        (store.delete_link(&link.id), "Deleted")
+    } else {
+        (
+            store.invalidate_link(&link.id),
+            "Invalidated (kept as history)",
+        )
+    };
+    match res {
+        Ok(()) => ToolResult::text(format!("{verb}: {} --{relation}--> {}", from.name, to.name)),
+        Err(e) => ToolResult::error(format!("failed to unlink: {e}")),
     }
 }
 
@@ -2834,6 +3103,25 @@ fn tool_memoir_inspect(store: &Store, args: &Value) -> ToolResult {
         output.push_str(&format!("  labels: {labels_str}\n"));
     }
 
+    let facts = match icm_core::concept_facts(store, &concept) {
+        Ok(facts) => facts,
+        // A backend without a facts layer: the inspect stands alone.
+        Err(icm_core::IcmError::Unsupported(_)) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(concept = %concept.name, error = %e, "memoir inspect: facts lookup failed");
+            Vec::new()
+        }
+    };
+    if !facts.is_empty() {
+        output.push_str("  facts:\n");
+        for f in &facts {
+            output.push_str(&format!(
+                "    {}.{} = {}  [{}]\n",
+                f.entity, f.key, f.value, f.source
+            ));
+        }
+    }
+
     let (neighbors, links) = match store.get_neighborhood(&concept.id, depth) {
         Ok(r) => r,
         Err(e) => return ToolResult::error(format!("graph error: {e}")),
@@ -2850,7 +3138,55 @@ fn tool_memoir_inspect(store: &Store, args: &Value) -> ToolResult {
         for link in &links {
             let src = name_map.get(link.source_id.as_str()).unwrap_or(&"?");
             let tgt = name_map.get(link.target_id.as_str()).unwrap_or(&"?");
-            output.push_str(&format!("  {src} --{}--> {tgt}\n", link.relation));
+            let via = link
+                .source
+                .as_deref()
+                .map(|s| format!("  [{s}]"))
+                .unwrap_or_default();
+            output.push_str(&format!("  {src} --{}--> {tgt}{via}\n", link.relation));
+        }
+    }
+
+    if args
+        .get("history")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        match store.get_link_history(&concept.id) {
+            Ok(history) if !history.is_empty() => {
+                let name_of = |id: &str| -> String {
+                    if id == concept.id {
+                        return concept.name.clone();
+                    }
+                    store
+                        .get_concept(id)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.name)
+                        .unwrap_or_else(|| "?".to_string())
+                };
+                output.push_str("\nLink history:\n");
+                for l in &history {
+                    let until = l
+                        .invalidated_at
+                        .map(|t| format!(" until {}", t.format("%Y-%m-%d")))
+                        .unwrap_or_else(|| " (active)".to_string());
+                    let via = l
+                        .source
+                        .as_deref()
+                        .map(|s| format!(" [{s}]"))
+                        .unwrap_or_default();
+                    output.push_str(&format!(
+                        "  {} --{}--> {} since {}{until}{via}\n",
+                        name_of(&l.source_id),
+                        l.relation,
+                        name_of(&l.target_id),
+                        l.created_at.format("%Y-%m-%d"),
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return ToolResult::error(format!("history error: {e}")),
         }
     }
 
@@ -3155,7 +3491,13 @@ fn tool_feedback_search(
     };
     let topic = get_str(args, "topic");
     let limit = get_i64(args, "limit", 5).clamp(1, 100) as usize;
-    let query_embedding = embedder.and_then(|emb| emb.embed_query(query).ok());
+    let query_embedding = embedder.and_then(|emb| {
+        emb.embed_query(query)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "query embedding failed; feedback search uses keyword search")
+            })
+            .ok()
+    });
 
     match store.search_feedback(query, query_embedding.as_deref(), topic, limit) {
         Ok(results) => {
@@ -3297,6 +3639,154 @@ mod tests {
             1,
             "error prefix must not be doubled: {text}"
         );
+    }
+
+    #[test]
+    fn memoir_unlink_keeps_history_with_source() {
+        let store = test_store();
+        let call = |name: &str, args: Value| call_tool(&store, None, name, &args, false);
+        call("icm_memoir_create", json!({"name": "m"}));
+        for n in ["api", "redis"] {
+            call(
+                "icm_memoir_add_concept",
+                json!({"memoir": "m", "name": n, "definition": n}),
+            );
+        }
+        let link = json!({"memoir": "m", "from": "api", "to": "redis",
+                          "relation": "depends_on", "source": "pr:42"});
+        assert!(!call("icm_memoir_link", link.clone()).is_error);
+
+        let unlink = call("icm_memoir_unlink", link.clone());
+        assert!(!unlink.is_error, "{}", unlink.content[0].text);
+        assert!(call("icm_memoir_unlink", link).is_error, "already inactive");
+
+        let plain = call("icm_memoir_inspect", json!({"memoir": "m", "name": "api"}));
+        assert!(plain.content[0].text.contains("(no links)"));
+        let hist = call(
+            "icm_memoir_inspect",
+            json!({"memoir": "m", "name": "api", "history": true}),
+        );
+        let text = &hist.content[0].text;
+        assert!(text.contains("api --depends_on--> redis"), "{text}");
+        assert!(text.contains("until") && text.contains("[pr:42]"), "{text}");
+    }
+
+    #[test]
+    fn memoir_inspect_shows_the_concept_facts() {
+        use icm_core::FactsStore;
+        let store = test_store();
+        let call = |name: &str, args: Value| call_tool(&store, None, name, &args, false);
+        call("icm_memoir_create", json!({"name": "m"}));
+        call(
+            "icm_memoir_add_concept",
+            json!({"memoir": "m", "name": "api", "definition": "d",
+                   "labels": "entity:service:api"}),
+        );
+        store
+            .set_fact("service:api", "owner", "team-core", "test")
+            .unwrap();
+        store.set_fact("api", "port", "8080", "test").unwrap();
+        store.set_fact("other", "port", "1", "test").unwrap();
+
+        let out = call("icm_memoir_inspect", json!({"memoir": "m", "name": "api"}));
+        let text = &out.content[0].text;
+        assert!(text.contains("service:api.owner = team-core"), "{text}");
+        assert!(text.contains("api.port = 8080"), "{text}");
+        assert!(!text.contains("other.port"), "{text}");
+    }
+
+    #[test]
+    fn memoir_ontology_is_enforced_through_mcp() {
+        let store = test_store();
+        let call = |name: &str, args: Value| call_tool(&store, None, name, &args, false);
+        call("icm_memoir_create", json!({"name": "ops"}));
+        let set = call(
+            "icm_memoir_set_ontology",
+            json!({"memoir": "ops", "types": ["incident", "deploy"],
+                   "relations": ["incident:caused_by:deploy"], "require_type": true}),
+        );
+        assert!(!set.is_error, "{}", set.content[0].text);
+
+        let bad = call(
+            "icm_memoir_add_concept",
+            json!({"memoir": "ops", "name": "x", "definition": "d"}),
+        );
+        assert!(bad.is_error, "untyped concept must be refused");
+
+        for (n, t) in [("outage", "incident"), ("v42", "deploy")] {
+            let r = call(
+                "icm_memoir_add_concept",
+                json!({"memoir": "ops", "name": n, "definition": "d", "labels": format!("type:{t}")}),
+            );
+            assert!(!r.is_error, "{}", r.content[0].text);
+        }
+        let ok = call(
+            "icm_memoir_link",
+            json!({"memoir": "ops", "from": "outage", "to": "v42", "relation": "caused_by"}),
+        );
+        assert!(!ok.is_error, "{}", ok.content[0].text);
+        let rev = call(
+            "icm_memoir_link",
+            json!({"memoir": "ops", "from": "v42", "to": "outage", "relation": "caused_by"}),
+        );
+        assert!(rev.is_error);
+
+        let show = call("icm_memoir_show", json!({"name": "ops"}));
+        assert!(show.content[0].text.contains("incident:caused_by:deploy"));
+
+        let clear = call(
+            "icm_memoir_set_ontology",
+            json!({"memoir": "ops", "clear": true}),
+        );
+        assert!(!clear.is_error);
+        let free = call(
+            "icm_memoir_add_concept",
+            json!({"memoir": "ops", "name": "x", "definition": "d"}),
+        );
+        assert!(!free.is_error, "{}", free.content[0].text);
+    }
+
+    #[test]
+    fn recall_appends_concepts_only_when_asked() {
+        let store = test_store();
+        let call = |name: &str, args: Value| call_tool(&store, None, name, &args, false);
+        call("icm_memoir_create", json!({"name": "ops"}));
+        call(
+            "icm_memoir_add_concept",
+            json!({"memoir": "ops", "name": "checkout-api", "definition": "Payment checkout service"}),
+        );
+        call(
+            "icm_memoir_add_concept",
+            json!({"memoir": "ops", "name": "redis", "definition": "Session cache"}),
+        );
+        call(
+            "icm_memoir_link",
+            json!({"memoir": "ops", "from": "checkout-api", "to": "redis", "relation": "depends_on"}),
+        );
+        call(
+            "icm_memory_store",
+            json!({"topic": "decisions-shop", "content": "checkout latency spikes come from cold caches"}),
+        );
+
+        let base = json!({"query": "checkout latency", "project": ""});
+        let plain = call("icm_memory_recall", base.clone());
+        assert!(!plain.content[0].text.contains("Related concepts"));
+
+        let mut with = base.clone();
+        with["concepts"] = json!(true);
+        let text = call("icm_memory_recall", with).content[0].text.clone();
+        assert!(text.contains("Related concepts (memoirs):"), "{text}");
+        assert!(text.contains("[ops] checkout-api"), "{text}");
+        assert!(
+            text.contains("checkout-api --depends_on--> redis"),
+            "{text}"
+        );
+
+        let mut json_fmt = base;
+        json_fmt["concepts"] = json!(true);
+        json_fmt["format"] = json!("json");
+        let out = call("icm_memory_recall", json_fmt).content[0].text.clone();
+        assert!(serde_json::from_str::<Value>(&out).is_ok(), "{out}");
     }
 
     /// Manual-testing finding (against a real local Postgres backend):
@@ -6369,5 +6859,83 @@ description = "A test project"
                 RELATED_MAX_LIMIT
             );
         }
+    }
+
+    /// A failed query embedding makes legacy recall fall back to keyword
+    /// search. The fallback must still answer, and the cause must reach the
+    /// log: before, the only sign was a missing score.
+    #[test]
+    fn legacy_recall_logs_a_failed_embedding_and_still_answers() {
+        use std::sync::{Arc, Mutex};
+
+        struct FailingEmbedder;
+        impl Embedder for FailingEmbedder {
+            fn embed(&self, _text: &str) -> icm_core::IcmResult<Vec<f32>> {
+                Err(icm_core::IcmError::Embedding("model unavailable".into()))
+            }
+            fn embed_batch(&self, _texts: &[&str]) -> icm_core::IcmResult<Vec<Vec<f32>>> {
+                Err(icm_core::IcmError::Embedding("model unavailable".into()))
+            }
+            fn dimensions(&self) -> usize {
+                384
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let store = test_store();
+        store
+            .store(Memory::new(
+                "t".into(),
+                "fallback probe entry".into(),
+                Importance::Medium,
+            ))
+            .unwrap();
+        let buf = Buf::default();
+        let writer = {
+            let buf = buf.clone();
+            move || buf.clone()
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let res = tracing::subscriber::with_default(subscriber, || {
+            tool_recall_on(
+                &store,
+                Some(&FailingEmbedder),
+                &json!({"query": "fallback probe entry", "project": ""}),
+                true,
+                RecallEngine::Legacy,
+                None,
+            )
+        });
+
+        assert!(!res.is_error, "{}", res.content[0].text);
+        assert!(
+            res.content[0].text.contains("fallback probe entry"),
+            "{}",
+            res.content[0].text
+        );
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("query embedding failed; recall uses keyword search")
+                && log.contains("model unavailable"),
+            "{log}"
+        );
     }
 }

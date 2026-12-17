@@ -181,7 +181,7 @@ export const IcmPlugin: Plugin = async ({ $, directory }) => {
       }
 
       // Project-scoped recall: top-N relevant memories for this project.
-      const ctx = icmCapture(["recall-project", "--project", project, "--limit", "5"], directory)
+      const ctx = icmCapture(["recall-project", "--limit", "5"], directory)
       if (ctx) {
         output.system.push(ctx)
         console.error(

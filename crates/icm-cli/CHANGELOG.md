@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.11.7](https://github.com/rtk-ai/icm/compare/icm-v0.11.6...icm-v0.11.7) (2026-12-17)
+
+
+### Features
+
+* **cli:** add icm topic merge and icm topic rename ([ab8522f](https://github.com/rtk-ai/icm/commit/ab8522f421f1c43b434bfb11a3f9c34d9d7b34d7))
+* **hook:** no recall on short prompts, no memory injected twice in a session ([aa4bf1f](https://github.com/rtk-ai/icm/commit/aa4bf1f3104b79c9504ce2eed73ef11dc1cf5a42))
+* **memoir:** link provenance and invalidation history ([67c7366](https://github.com/rtk-ai/icm/commit/67c73665ed92293428a4988318e78e6f4ee9c24e))
+* **memoir:** optional per-memoir ontology for concept types and relations ([62c2686](https://github.com/rtk-ai/icm/commit/62c2686440f9d82bd922a10ffdf1ceb64d64c137))
+* **memoir:** show a concept's facts in inspect ([964aba6](https://github.com/rtk-ai/icm/commit/964aba660084a0dc02c03c0b6a912c4e327e798f))
+* **recall:** optional Jev reranking for `icm recall` ([cb351af](https://github.com/rtk-ai/icm/commit/cb351af9150bc347423fc9825c20abeeb9a5fcab))
+* **recall:** optional memoir concept context ([8d5d994](https://github.com/rtk-ai/icm/commit/8d5d9948448a90efd9196c25854827527ca428a1))
+* **serve:** Agent Memory Leaderboard API ([91b8188](https://github.com/rtk-ai/icm/commit/91b8188534f31e591ab69bd0ff552226776b571d))
+
+
+### Bug Fixes
+
+* **cli:** avoid panics when truncating display strings ([d342a7c](https://github.com/rtk-ai/icm/commit/d342a7c361de6d1e7f707520c6ade1f6822fa8f6))
+* **cli:** fold duplicates and handle case-variant topics in topic merge ([d66e4c0](https://github.com/rtk-ai/icm/commit/d66e4c07d471c4220e213c99f3a1c7a02e537598))
+* **embeddings:** resolve quantized fastembed model variants deterministically ([9be2b03](https://github.com/rtk-ai/icm/commit/9be2b039a87495ba223972599e19d2d2a4b62bfa))
+* **embeddings:** resolve quantized fastembed model variants deterministically ([1a79e14](https://github.com/rtk-ai/icm/commit/1a79e14786d09b6d0129063e98d8fb6e1973bffa))
+* **hook:** count CJK characters as words, mark only rendered memories as seen ([c8d73cc](https://github.com/rtk-ai/icm/commit/c8d73cce6d7d945cbac2c83442c5186e846ebd0c))
+* **memoir:** cap concept facts and log a failed facts lookup ([4e31302](https://github.com/rtk-ai/icm/commit/4e31302fffb78899beab789877bcc5fc8b8d8529))
+* **memoir:** keep link history on re-assert and migrate v2 databases ([e134d75](https://github.com/rtk-ai/icm/commit/e134d757606340650d301b729c143e0adfba24e7))
+* **memoir:** migrate ontology on v2 databases and reject corrupt ontology JSON ([e04f3b8](https://github.com/rtk-ai/icm/commit/e04f3b86c7ae76ba5449e092075b79f4f1bd2018))
+* **opencode:** drop the unsupported --project flag from the V1 plugin's recall-project too ([5c005d9](https://github.com/rtk-ai/icm/commit/5c005d94836b058e071f669f13c8ba81d03b3a62))
+* **opencode:** remove unsupported project flag from recall-project ([e5f7f0d](https://github.com/rtk-ai/icm/commit/e5f7f0dec001ba988cd0e9ed953912cdc692785f))
+* **opencode:** remove unsupported project flag from recall-project ([675fcb3](https://github.com/rtk-ai/icm/commit/675fcb3c1e6d752bb69d8866b46c4dcc21b69731))
+* **patterns:** name a keyword-less pattern without slicing its id by bytes ([188c29e](https://github.com/rtk-ai/icm/commit/188c29e5df193184676219caf412d5f47c7330de))
+* **recall:** cap concept context size and drop stop words in rank_concepts ([3c0a87d](https://github.com/rtk-ai/icm/commit/3c0a87dee9ef28d779ae3b751ec89ee8b6e6b72e))
+* **recall:** count access once and fall back cleanly when reranking fails ([d93458a](https://github.com/rtk-ai/icm/commit/d93458a00c7d0ae141ca3878fb99fb156eea1877))
+* **recall:** fuse Korean substring matches with the ranked hits ([be51110](https://github.com/rtk-ai/icm/commit/be51110f9811020235dc052bbebbdfd31b838098))
+* **recall:** log errors that recall and search drop ([2fef932](https://github.com/rtk-ai/icm/commit/2fef932ec3b07d9b1fe01326a0de99039894d86e))
+* **serve:** cap and harden the Agent Memory Leaderboard API ([3ad57d3](https://github.com/rtk-ai/icm/commit/3ad57d37e0d2192cbc59db86c6d94c0b0029e62f))
+* **store:** log search rows that fail to decode ([fd13a6c](https://github.com/rtk-ai/icm/commit/fd13a6ce9aa1c6ea762acc7f7f23d3f1c2b25053))
+
 ## [0.11.6](https://github.com/rtk-ai/icm/compare/icm-v0.11.5...icm-v0.11.6) (2026-11-25)
 
 

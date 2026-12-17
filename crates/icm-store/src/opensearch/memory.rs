@@ -76,7 +76,8 @@ impl OpenSearchStore {
             self.request(
                 "POST",
                 &format!(
-                    "{IDX_MEMORIES}/_update/{existing_id}?{}",
+                    "{IDX_MEMORIES}/_update/{}?{}",
+                    invalid_id_guard(&existing_id)?,
                     self.refresh_param()
                 ),
                 Some(json!({"doc": {
@@ -329,9 +330,12 @@ impl MemoryStore for OpenSearchStore {
             return Ok(());
         }
         // Best-effort; a missing doc is not an error for recall bookkeeping.
+        let Some(segment) = doc_id_segment(id) else {
+            return Ok(());
+        };
         let _ = self.request(
             "POST",
-            &format!("{IDX_MEMORIES}/_update/{id}"),
+            &format!("{IDX_MEMORIES}/_update/{segment}"),
             Some(json!({
                 "script": {
                     "lang": "painless",

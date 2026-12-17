@@ -51,7 +51,12 @@ export function safeRedirectTarget(raw: string | null, origin: string): string {
 	try {
 		const url = new URL(raw, origin);
 		if (url.origin !== origin) return '/';
-		return `${url.pathname}${url.search}${url.hash}`;
+		const target = `${url.pathname}${url.search}${url.hash}`;
+		// Security audit 0.11.7: "/.//host" resolves on this origin, but its
+		// pathname is "//host", which the browser then reads as another
+		// origin. Check the string that is actually navigated to.
+		if (new URL(target, origin).origin !== origin) return '/';
+		return target;
 	} catch {
 		return '/';
 	}

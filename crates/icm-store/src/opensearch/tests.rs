@@ -20,6 +20,24 @@ fn test_url_encode_path_segment() {
     assert_eq!(url_encode_path_segment("a b"), "a%20b");
 }
 
+/// Security audit 0.11.7: `..` survives percent-encoding and a URL parser
+/// resolves it, so `_doc/..` reached the index itself.
+#[test]
+fn test_doc_id_segment_refuses_dot_segments() {
+    for id in ["", ".", ".."] {
+        assert_eq!(doc_id_segment(id), None, "{id:?}");
+        assert!(matches!(invalid_id_guard(id), Err(IcmError::NotFound(_))));
+    }
+    // Dots inside a longer id are an ordinary id.
+    assert_eq!(doc_id_segment("...").as_deref(), Some("..."));
+    assert_eq!(doc_id_segment("a..b").as_deref(), Some("a..b"));
+    assert_eq!(doc_id_segment("../x").as_deref(), Some("..%2Fx"));
+    assert_eq!(
+        doc_id_segment("01MA2FBY4GF1DN77PE1N0230HW").as_deref(),
+        Some("01MA2FBY4GF1DN77PE1N0230HW")
+    );
+}
+
 /// Audit regression: `apply_decay`'s Painless script computed a raw
 /// multiplier that goes negative for low-importance/low-access memories
 /// at factor<0.5 (still inside the CLI's own validated range). This

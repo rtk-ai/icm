@@ -94,7 +94,7 @@ impl OpenSearchStore {
             "PUT",
             &format!(
                 "{IDX_MEMORIES}/_doc/{}?{}",
-                url_encode_path_segment(&memory.id),
+                invalid_id_guard(&memory.id)?,
                 self.refresh_param()
             ),
             Some(Self::memory_to_source(memory)),
@@ -115,7 +115,12 @@ impl MemoryStore for OpenSearchStore {
     }
 
     fn get(&self, id: &str) -> IcmResult<Option<Memory>> {
-        let path = format!("{IDX_MEMORIES}/_doc/{}", url_encode_path_segment(id));
+        // No document can have such an id: not found, rather than a request
+        // to another route.
+        let Some(segment) = doc_id_segment(id) else {
+            return Ok(None);
+        };
+        let path = format!("{IDX_MEMORIES}/_doc/{segment}");
         match self.get_json(&path)? {
             Some(v) => {
                 if v.get("found").and_then(|f| f.as_bool()).unwrap_or(false) {
@@ -141,7 +146,7 @@ impl MemoryStore for OpenSearchStore {
             "PUT",
             &format!(
                 "{IDX_MEMORIES}/_doc/{}?{}",
-                url_encode_path_segment(&memory.id),
+                invalid_id_guard(&memory.id)?,
                 self.refresh_param()
             ),
             Some(doc),
@@ -158,7 +163,7 @@ impl MemoryStore for OpenSearchStore {
             "DELETE",
             &format!(
                 "{IDX_MEMORIES}/_doc/{}?{}",
-                url_encode_path_segment(id),
+                invalid_id_guard(id)?,
                 self.refresh_param()
             ),
             None,

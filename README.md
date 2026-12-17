@@ -174,7 +174,7 @@ What the hooks do:
 | Hook | What it does |
 |------|-------------|
 | `icm hook start` | Inject a wake-up pack of critical/high memories at session start (~500 tokens) |
-| `icm hook pre` | Auto-allow `icm` CLI commands (no permission prompt) |
+| `icm hook pre` | Auto-allow `icm` memory commands such as `store` and `recall` (no permission prompt); `export`, `backup`, `import`, `init`, `--db` and the like still ask |
 | `icm hook post` | Extract facts from tool output every N calls (auto-extraction) |
 | `icm hook compact` | Extract memories from transcript before context compression |
 | `icm hook prompt` | Inject recalled context at the start of each user prompt |

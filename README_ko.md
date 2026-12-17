@@ -179,7 +179,7 @@ icm init --mode all       # also register the MCP server in every tool that supp
 | 훅 | 하는 일 |
 |------|-------------|
 | `icm hook start` | 세션 시작 시 critical/high 메모리로 구성된 웨이크업 팩을 주입(~500 토큰) |
-| `icm hook pre` | `icm` CLI 명령을 자동 허용(권한 확인 없음) |
+| `icm hook pre` | `store`, `recall` 같은 `icm` 메모리 명령을 자동 허용(권한 확인 없음). `export`, `backup`, `import`, `init`, `--db` 등은 계속 확인을 요청 |
 | `icm hook post` | N회 호출마다 도구 출력에서 사실을 추출(자동 추출) |
 | `icm hook compact` | 컨텍스트 압축 전에 대화 기록에서 메모리를 추출 |
 | `icm hook prompt` | 각 사용자 프롬프트의 시작 부분에 검색된 컨텍스트를 주입 |

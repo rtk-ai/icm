@@ -179,7 +179,7 @@ icm init --mode all       # also register the MCP server in every tool that supp
 | フック | 内容 |
 |------|-------------|
 | `icm hook start` | セッション開始時に critical/high の記憶からなるウェイクアップパックを注入（約 500 トークン） |
-| `icm hook pre` | `icm` CLI コマンドを自動許可（権限確認なし） |
+| `icm hook pre` | `store` や `recall` などの `icm` メモリコマンドを自動許可（権限確認なし）。`export`、`backup`、`import`、`init`、`--db` などは引き続き確認が必要 |
 | `icm hook post` | N 回の呼び出しごとにツール出力から事実を抽出（自動抽出） |
 | `icm hook compact` | コンテキスト圧縮の前にトランスクリプトから記憶を抽出 |
 | `icm hook prompt` | ユーザーの各プロンプトの先頭に想起したコンテキストを注入 |

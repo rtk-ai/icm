@@ -179,7 +179,7 @@ icm init --mode all       # also register the MCP server in every tool that supp
 | 钩子 | 作用 |
 |------|-------------|
 | `icm hook start` | 在会话开始时注入由 critical/high 记忆组成的唤醒包（约 500 tokens） |
-| `icm hook pre` | 自动允许 `icm` CLI 命令（无需权限确认） |
+| `icm hook pre` | 自动允许 `store`、`recall` 等 `icm` 记忆命令（无需权限确认）；`export`、`backup`、`import`、`init`、`--db` 等仍需确认 |
 | `icm hook post` | 每 N 次调用从工具输出中提取事实（自动提取） |
 | `icm hook compact` | 在上下文压缩前从对话记录中提取记忆 |
 | `icm hook prompt` | 在每条用户提示的开头注入召回的上下文 |

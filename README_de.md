@@ -184,7 +184,7 @@ Was die Hooks tun:
 | Hook | Was er tut |
 |------|-------------|
 | `icm hook start` | Fügt zu Beginn der Session ein Wake-up-Paket mit critical/high-Erinnerungen ein (~500 Tokens) |
-| `icm hook pre` | Erlaubt `icm`-CLI-Befehle automatisch (keine Berechtigungsabfrage) |
+| `icm hook pre` | Erlaubt `icm`-Speicherbefehle wie `store` und `recall` automatisch (keine Berechtigungsabfrage); `export`, `backup`, `import`, `init`, `--db` und Ähnliches fragen weiterhin nach |
 | `icm hook post` | Extrahiert alle N Aufrufe Fakten aus Tool-Ausgaben (automatische Extraktion) |
 | `icm hook compact` | Extrahiert Erinnerungen aus dem Transkript vor der Kontextkomprimierung |
 | `icm hook prompt` | Fügt zu Beginn jedes Nutzer-Prompts abgerufenen Kontext ein |

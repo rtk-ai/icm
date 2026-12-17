@@ -126,6 +126,92 @@ fn a_resumed_download_from_a_server_ignoring_range_is_not_corrupted() {
     assert_eq!(std::fs::read(path).unwrap(), BODY);
 }
 
+/// Security audit 0.11.7: the Hub token goes to the Hub, never to the host
+/// its redirect names. The CDN stand-in listens on `localhost`, a different
+/// host from the Hub's `127.0.0.1` for an HTTP client.
+#[test]
+fn the_token_is_not_sent_to_the_host_a_redirect_names() {
+    use std::sync::{Arc, Mutex};
+
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn = TcpListener::bind("localhost:0").unwrap();
+    let endpoint = format!("http://{}", hub.local_addr().unwrap());
+    let cdn_url = format!(
+        "http://localhost:{}/cdn/blob",
+        cdn.local_addr().unwrap().port()
+    );
+    // (which server, whether the request carried `Authorization`)
+    let seen: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+
+    for (role, listener) in [("hub", hub), ("cdn", cdn)] {
+        let seen = Arc::clone(&seen);
+        let cdn_url = cdn_url.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut authorized = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        authorized = true;
+                    }
+                }
+                seen.lock().unwrap().push((role, authorized));
+                let response = if role == "hub" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\n\
+                         X-Repo-Commit: 1111111111111111111111111111111111111111\r\n\
+                         X-Linked-Etag: \"{ETAG}\"\r\nX-Linked-Size: {}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    )
+                    .into_bytes()
+                } else {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(BODY);
+                    r
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    let path = ApiBuilder::new()
+        .with_token(Some("hf_test_token_not_a_real_one".to_string()))
+        .with_endpoint(endpoint)
+        .with_cache_dir(cache.path().to_path_buf())
+        .with_progress(false)
+        .with_retries(0)
+        .build()
+        .unwrap()
+        .model("org/model".to_string())
+        .get("model.onnx")
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), BODY);
+
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().any(|(role, auth)| *role == "hub" && *auth),
+        "the Hub must still get the token: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(role, _)| *role == "cdn"),
+        "the CDN was never reached: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|(role, auth)| *role == "cdn" && *auth),
+        "the token reached the redirect's host: {seen:?}"
+    );
+}
+
 /// The real Hub and its Xet CDN, for the default model's `model.onnx`
 /// (545,851 bytes; the weights are in `model.onnx_data`). Needs the network:
 /// `cargo test -p icm-core --test hf_hub_xet -- --ignored`.

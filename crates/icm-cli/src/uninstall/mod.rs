@@ -28,12 +28,121 @@ pub(crate) mod scan_dir;
 /// `backup.rs` both used plain `fs::write`, truncate-then-write, which can
 /// leave the user's real settings.json/config.toml or our own backup
 /// manifest half-written on a crash).
+///
+/// The temp file sits next to `path`, and that directory can be one somebody
+/// else filled: `icm uninstall` rewrites `AGENTS.md`, `CLAUDE.md` and the
+/// like in the current project. So the temp file is always a file this call
+/// creates itself, under a name that cannot be guessed. An entry already at
+/// that name, a symbolic link included, is never opened, written through or
+/// removed: another name is tried instead.
+///
+/// The new file takes the permissions of the one it replaces, so a config
+/// its owner made private stays private.
 pub(crate) fn atomic_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".icm-tmp");
-    let tmp_path = path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, content)?;
-    std::fs::rename(&tmp_path, path)
+    atomic_write_with(path, content, temp_suffixes())
+}
+
+/// How many temp names one write tries before giving up.
+const TEMP_NAME_ATTEMPTS: usize = 8;
+
+/// Suffixes for the temp file of one write, different on every call and in
+/// every process.
+fn temp_suffixes() -> impl Iterator<Item = String> {
+    use std::hash::{BuildHasher, Hasher};
+    // `RandomState` is seeded from the system's random source. A guessed name
+    // would only make the write try the next one, never follow what is there.
+    let seed = std::collections::hash_map::RandomState::new();
+    (0..TEMP_NAME_ATTEMPTS).map(move |attempt| {
+        let mut hasher = seed.build_hasher();
+        hasher.write_usize(attempt);
+        format!("{:016x}", hasher.finish())
+    })
+}
+
+/// [`atomic_write`] with the temp-name suffixes given by the caller.
+fn atomic_write_with(
+    path: &std::path::Path,
+    content: &[u8],
+    suffixes: impl Iterator<Item = String>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
+    // Permissions of the file being replaced, when there is one.
+    let replaced = std::fs::metadata(path).ok().map(|m| m.permissions());
+
+    for suffix in suffixes {
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(".icm-tmp.");
+        tmp_name.push(suffix);
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let mut file = match create_temp_file(&tmp_path, replaced.as_ref()) {
+            Ok(file) => file,
+            // Something is already there. It is not ours: leave it alone.
+            // The entry is looked up instead of trusting the error kind:
+            // Windows reports a directory at that name as a permission error.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || std::fs::symlink_metadata(&tmp_path).is_ok() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(content).and_then(|()| file.flush());
+        drop(file);
+        let result = written.and_then(|()| std::fs::rename(&tmp_path, path));
+        if result.is_err() {
+            // The temp file is the one created above: removing it is safe.
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free temp file name next to {}", path.display()),
+    ))
+}
+
+/// Create the temp file, and only create it: `create_new` fails on any
+/// existing entry and does not follow a symbolic link. With `replaced`, the
+/// file never has wider permissions than the file it is about to replace.
+fn create_temp_file(
+    tmp_path: &std::path::Path,
+    replaced: Option<&std::fs::Permissions>,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let mode = replaced.map(|p| {
+        use std::os::unix::fs::PermissionsExt;
+        p.mode() & 0o777
+    });
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let file = options.open(tmp_path)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        // The umask may have narrowed the mode asked for at creation.
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            drop(file);
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = replaced;
+    Ok(file)
 }
 
 /// CLI surface for `icm uninstall`. Kept here so the rest of the crate only
@@ -277,46 +386,167 @@ mod tests {
         assert!(!should_refuse_purge(&plan, false));
     }
 
+    /// Names of the entries in `dir`, sorted.
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn suffixes(names: &[&str]) -> impl Iterator<Item = String> {
+        names
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
     #[test]
     fn atomic_write_replaces_content_and_leaves_no_temp_file() {
-        let dir =
-            std::env::temp_dir().join(format!("icm-atomic-write-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("target.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.txt");
         std::fs::write(&path, "v1").unwrap();
 
         atomic_write(&path, b"v2").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2");
-        assert!(!path.with_file_name("target.txt.icm-tmp").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries(dir.path()), ["target.txt"]);
     }
 
-    /// Audit finding: plain `fs::write` truncates the destination before
-    /// writing, so a write failure mid-way corrupts the existing file. The
-    /// atomic version must leave the original file fully intact if the
-    /// (separate) temp file write fails, since the destination is only ever
-    /// touched by the final `rename`.
     #[test]
-    fn atomic_write_preserves_original_when_temp_write_fails() {
-        let dir =
-            std::env::temp_dir().join(format!("icm-atomic-write-fail-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("target.txt");
-        std::fs::write(&path, "original").unwrap();
-        // Force the temp-file write to fail by pre-occupying its path with
-        // a directory instead of a plain file.
-        let tmp_path = path.with_file_name("target.txt.icm-tmp");
-        std::fs::create_dir_all(&tmp_path).unwrap();
+    fn atomic_write_creates_a_file_that_was_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.json");
 
-        let result = atomic_write(&path, b"new content");
+        atomic_write(&path, b"{}").unwrap();
 
-        assert!(result.is_err(), "write into a directory must fail");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "original",
-            "destination must be untouched when the temp write fails"
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(entries(dir.path()), ["new.json"]);
+    }
+
+    #[test]
+    fn temp_names_differ_within_a_write_and_between_writes() {
+        let first: Vec<String> = temp_suffixes().collect();
+        let second: Vec<String> = temp_suffixes().collect();
+        assert_eq!(first.len(), TEMP_NAME_ATTEMPTS);
+        let mut all: Vec<&String> = first.iter().chain(second.iter()).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 2 * TEMP_NAME_ATTEMPTS, "{first:?} {second:?}");
+    }
+
+    /// The temp file sits in a directory a project may have filled. A
+    /// symbolic link waiting at the temp name must not be written through:
+    /// the file it points to keeps its content, the link is left where it
+    /// is, and the write goes through under another name.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_write_through_a_link_at_the_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "ORIGINAL").unwrap();
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, "before").unwrap();
+        let planted = dir.path().join("AGENTS.md.icm-tmp.aaaa");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        atomic_write_with(&path, b"after", suffixes(&["aaaa", "bbbb"])).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert!(
+            std::fs::symlink_metadata(&path).unwrap().is_file(),
+            "the rewritten file is a regular file, not the link"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            entries(dir.path()),
+            ["AGENTS.md", "AGENTS.md.icm-tmp.aaaa"],
+            "the planted link is not ours to remove, and no temp file is left"
+        );
+    }
+
+    /// Same for a link that points nowhere yet: nothing is created at its
+    /// target.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_create_the_target_of_a_dangling_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let absent = outside.path().join("absent.txt");
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, "before").unwrap();
+        std::os::unix::fs::symlink(&absent, dir.path().join("AGENTS.md.icm-tmp.aaaa")).unwrap();
+
+        atomic_write_with(&path, b"after", suffixes(&["aaaa", "bbbb"])).unwrap();
+
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+    }
+
+    /// The name used before this fix was fixed: `<file>.icm-tmp`. A link
+    /// left there by a project is no longer on the path of the write.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_ignores_a_link_at_the_former_fixed_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "ORIGINAL").unwrap();
+        let path = dir.path().join("AGENTS.md");
+        std::fs::write(&path, "before").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("AGENTS.md.icm-tmp")).unwrap();
+
+        atomic_write(&path, b"after").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    }
+
+    /// When every temp name is taken the write fails, and the destination
+    /// is untouched since only the final rename ever touches it.
+    #[test]
+    fn atomic_write_preserves_original_when_no_temp_file_can_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::create_dir(dir.path().join("target.txt.icm-tmp.aaaa")).unwrap();
+        std::fs::write(dir.path().join("target.txt.icm-tmp.bbbb"), "theirs").unwrap();
+
+        let result = atomic_write_with(&path, b"new content", suffixes(&["aaaa", "bbbb"]));
+
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.txt.icm-tmp.bbbb")).unwrap(),
+            "theirs",
+            "an entry that was already there is not overwritten"
+        );
+    }
+
+    /// A config its owner made private (it can hold API keys) must not come
+    /// back readable by everyone after a rewrite.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_the_permissions_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o600, 0o640, 0o664] {
+            let path = dir.path().join(format!("config-{mode:o}.toml"));
+            std::fs::write(&path, "api_key = \"k\"").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+            atomic_write(&path, b"api_key = \"k\"\n").unwrap();
+
+            let after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after, mode, "mode {mode:o} became {after:o}");
+        }
     }
 }

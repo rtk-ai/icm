@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.8](https://github.com/rtk-ai/icm/compare/icm-v0.11.7...icm-v0.11.8) (2026-12-17)
+
+
+### Bug Fixes
+
+* **cli:** keep a project's database files and root inside the project ([0aec92f](https://github.com/rtk-ai/icm/commit/0aec92f4dc15ee648126beab9b56e97d2999f453))
+* **embeddings:** keep the Hugging Face token off the redirect's host ([3e16cd7](https://github.com/rtk-ai/icm/commit/3e16cd745549e56e7be236482d1b2363769acc28))
+* **hooks:** auto-allow only memory commands, trust a project's .icm/ explicitly ([7a0f3e4](https://github.com/rtk-ai/icm/commit/7a0f3e4233ec1b3259aec073f36b798985533e72))
+* **hooks:** refuse the cmd.exe caret in auto-allowed commands ([d369025](https://github.com/rtk-ai/icm/commit/d36902539c00898cefd669d539cb3d0957693912))
+* **opensearch:** guard every document id that reaches a request path ([1530f4e](https://github.com/rtk-ai/icm/commit/1530f4ef998ff2d4e5b5c48b8e3a70c4773c9e14))
+* **opensearch:** refuse '.' and '..' as document ids ([1066c1e](https://github.com/rtk-ai/icm/commit/1066c1e32dd28a548eca08405739666cee653f9b))
+* **security:** harden the auto-allow hook and project-local databases (0.11.7 audit) ([ec23052](https://github.com/rtk-ai/icm/commit/ec23052ec9fea1af511b13cd208a3734f4f02562))
+* **summarizer:** run the codex and gemini workers isolated ([df17d31](https://github.com/rtk-ai/icm/commit/df17d315ff248097f57feb4e2145b9fcbb7e4c96))
+* **web:** close the open redirect after dashboard login ([201f17c](https://github.com/rtk-ai/icm/commit/201f17ced7117d01023bed7f39197f756f23734a))
+
 ## [0.11.7](https://github.com/rtk-ai/icm/compare/icm-v0.11.6...icm-v0.11.7) (2026-12-17)
 
 

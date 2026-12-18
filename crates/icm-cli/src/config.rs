@@ -60,6 +60,33 @@ pub struct Config {
     pub http: HttpConfig,
     pub cloud: CloudConfig,
     pub archive: ArchiveConfig,
+    pub update: UpdateConfig,
+}
+
+/// Automatic update settings.
+///
+/// Off by default: unless the user asks for it here (or with
+/// `ICM_AUTO_UPDATE`), no icm command looks for a newer release on its own.
+/// This section is read from the user's config file only, never from a
+/// project's `.icm/`, so a repository cannot switch it on.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// `"off"` (default), `"notify"` (look for a newer release in the
+    /// background and say so on a terminal) or `"apply"` (also install it,
+    /// with the checks of `icm upgrade --apply`).
+    pub auto: String,
+    /// Hours between two background checks. 0 means the default, 24.
+    pub check_interval_hours: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto: "off".into(),
+            check_interval_hours: 24,
+        }
+    }
 }
 
 /// Database storage settings.
@@ -1092,6 +1119,17 @@ workspace_id = "wrkspc_01AbCdEf"
         let sub = project.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         assert!(!is_trusted_project(&sub, &trusted));
+    }
+
+    #[test]
+    fn automatic_update_is_off_by_default_and_read_from_the_update_section() {
+        let config = Config::default();
+        assert_eq!(config.update.auto, "off");
+        assert_eq!(config.update.check_interval_hours, 24);
+
+        let config: Config = toml::from_str("[update]\nauto = \"apply\"\n").unwrap();
+        assert_eq!(config.update.auto, "apply");
+        assert_eq!(config.update.check_interval_hours, 24);
     }
 
     #[test]

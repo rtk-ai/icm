@@ -34,7 +34,7 @@ fn parse_semver_core(v: &str) -> Option<(u64, u64, u64)> {
 /// Falls back to the old equality-only check when either string doesn't
 /// parse as `major.minor.patch` — never silently treats an unparseable
 /// version as newer.
-fn is_newer_version(current: &str, latest: &str) -> bool {
+pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     match (parse_semver_core(current), parse_semver_core(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => latest != current,
@@ -77,10 +77,50 @@ fn target_for(os: &str, arch: &str, musl: bool) -> Result<(String, &'static str)
     Ok((format!("{arch}-{target_suffix}"), ext))
 }
 
-/// Fetch the latest release tag from the GitHub API.
-fn fetch_latest_version() -> Result<String> {
+/// A published release: its tag, and the version that tag stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Release {
+    pub tag: String,
+    pub version: String,
+}
+
+impl Release {
+    /// Read a release from its tag (`icm-v0.11.8`).
+    ///
+    /// The tag goes into the download address and the version onto the
+    /// terminal, and both come from a server's answer: anything that is not
+    /// a plain version is refused here, once, for every caller.
+    pub(crate) fn from_tag(tag: &str) -> Result<Self> {
+        let version = tag.strip_prefix("icm-v").unwrap_or(tag);
+        let plain = !version.is_empty()
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+        if !plain || parse_semver_core(version).is_none() {
+            bail!("unexpected release tag {tag:?}");
+        }
+        Ok(Self {
+            tag: tag.to_string(),
+            version: version.to_string(),
+        })
+    }
+}
+
+/// The HTTP client of the upgrade: a server that stops answering ends the
+/// call instead of holding it open, which matters most to the background
+/// check, where nobody is there to interrupt it.
+fn http() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(60))
+        .build()
+}
+
+/// Fetch the latest release from the GitHub API.
+pub(crate) fn latest_release() -> Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = ureq::get(&url)
+    let resp = http()
+        .get(&url)
         .set("User-Agent", "icm-upgrader")
         .set("Accept", "application/vnd.github+json")
         .call()
@@ -91,12 +131,13 @@ fn fetch_latest_version() -> Result<String> {
         .get("tag_name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("missing tag_name in API response"))?;
-    Ok(tag.to_string())
+    Release::from_tag(tag)
 }
 
 /// Download a URL to a byte vector with size tracking.
 fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    let resp = ureq::get(url)
+    let resp = http()
+        .get(url)
         .set("User-Agent", "icm-upgrader")
         .call()
         .with_context(|| format!("failed to download {url}"))?;
@@ -240,6 +281,37 @@ fn report_embeddings_status(binary: &Path) {
     }
 }
 
+/// Who put this binary where it is, as far as its path tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallKind {
+    /// Homebrew: `brew upgrade icm` keeps its records straight.
+    Homebrew,
+    /// A system location a package manager (apt, dnf, rpm) may own.
+    SystemPackage,
+    /// Built from source: `cargo build`, `cargo install`, Nix.
+    SourceBuild,
+    /// Anything else: `install.sh`, or an archive unpacked by hand.
+    Standalone,
+}
+
+/// Classify the installation `exe` belongs to.
+pub(crate) fn install_kind(exe: &Path) -> InstallKind {
+    let path = exe.to_string_lossy();
+    if path.contains("/Cellar/") || path.contains("/homebrew/") {
+        InstallKind::Homebrew
+    } else if path.starts_with("/nix/store/")
+        || path.contains("/.cargo/bin/")
+        || path.contains("/target/debug/")
+        || path.contains("/target/release/")
+    {
+        InstallKind::SourceBuild
+    } else if path.starts_with("/usr/bin/") || path.starts_with("/opt/") {
+        InstallKind::SystemPackage
+    } else {
+        InstallKind::Standalone
+    }
+}
+
 /// Run the upgrade flow: fetch latest, verify checksum, replace binary.
 pub fn cmd_upgrade(apply: bool, check_only: bool) -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION");
@@ -247,8 +319,8 @@ pub fn cmd_upgrade(apply: bool, check_only: bool) -> Result<()> {
 
     // 1. Fetch latest release
     eprintln!("Checking for updates...");
-    let latest_tag = fetch_latest_version()?;
-    let latest_version = latest_tag.strip_prefix("icm-v").unwrap_or(&latest_tag);
+    let release = latest_release()?;
+    let latest_version = release.version.as_str();
     eprintln!("Latest version:  {latest_version}");
 
     if !is_newer_version(current_version, latest_version) {
@@ -276,22 +348,39 @@ pub fn cmd_upgrade(apply: bool, check_only: bool) -> Result<()> {
     // Detect package-managed installations — refuse to avoid breaking metadata
     let current_exe =
         std::env::current_exe().context("cannot determine current executable path")?;
-    let path_str = current_exe.to_string_lossy();
-    if path_str.contains("/Cellar/") || path_str.contains("/homebrew/") {
-        bail!(
+    match install_kind(&current_exe) {
+        InstallKind::Homebrew => bail!(
             "Detected Homebrew installation ({}).\nUse 'brew upgrade icm' instead to keep metadata consistent.",
             current_exe.display()
-        );
+        ),
+        InstallKind::SystemPackage => {
+            eprintln!(
+                "Warning: {} may be managed by a package manager (apt/dnf/rpm).",
+                current_exe.display()
+            );
+            eprintln!("Consider using your package manager to upgrade instead.");
+        }
+        InstallKind::SourceBuild | InstallKind::Standalone => {}
     }
-    if path_str.starts_with("/usr/bin/")
-        || path_str.starts_with("/opt/") && !path_str.contains("/homebrew/")
-    {
-        eprintln!(
-            "Warning: {} may be managed by a package manager (apt/dnf/rpm).",
-            current_exe.display()
-        );
-        eprintln!("Consider using your package manager to upgrade instead.");
+
+    install_release(&release, &current_exe)?;
+
+    eprintln!("Successfully upgraded to {latest_version}");
+    report_embeddings_status(&current_exe);
+    Ok(())
+}
+
+/// Download `release`, check it, and put it in the place of `current_exe`.
+///
+/// The one way a release gets installed, whoever asks: `icm upgrade --apply`
+/// and the automatic update both come through here, so neither can skip the
+/// checksum or the trial run of the new binary.
+pub(crate) fn install_release(release: &Release, current_exe: &Path) -> Result<()> {
+    if cfg!(windows) {
+        bail!("{WINDOWS_UPGRADE_HINT}");
     }
+    let latest_tag = release.tag.as_str();
+    let latest_version = release.version.as_str();
 
     // 2. Detect target
     let (target, ext) = detect_target()?;
@@ -338,11 +427,7 @@ pub fn cmd_upgrade(apply: bool, check_only: bool) -> Result<()> {
         return Err(e);
     }
 
-    swap_binary_into_place(&new_path, &current_exe, &backup_path)?;
-
-    eprintln!("Successfully upgraded to {latest_version}");
-    report_embeddings_status(&current_exe);
-    Ok(())
+    swap_binary_into_place(&new_path, current_exe, &backup_path)
 }
 
 /// Swap `new_path` into `current_exe`'s place, keeping `current_exe`'s
@@ -402,6 +487,94 @@ fn swap_failure_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_read_from_a_plain_version_tag_only() {
+        let release = Release::from_tag("icm-v0.11.8").unwrap();
+        assert_eq!(release.tag, "icm-v0.11.8");
+        assert_eq!(release.version, "0.11.8");
+        assert_eq!(
+            Release::from_tag("icm-v1.0.0-rc.1").unwrap().version,
+            "1.0.0-rc.1"
+        );
+
+        // The tag ends up in a download address and the version on a
+        // terminal: nothing but a version gets through.
+        for tag in [
+            "",
+            "icm-v",
+            "latest",
+            "icm-v0.11",
+            "icm-v0.11.8/../../other/repo",
+            "icm-v0.11.8?x=1",
+            "icm-v0.11.8 ",
+            "icm-v0.11.8\u{1b}[2J",
+            "icm-v0.11.8\nnext",
+        ] {
+            assert!(Release::from_tag(tag).is_err(), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn the_installation_is_classified_from_the_binary_path() {
+        for (path, kind) in [
+            (
+                "/opt/homebrew/Cellar/icm/0.11.8/bin/icm",
+                InstallKind::Homebrew,
+            ),
+            (
+                "/usr/local/Cellar/icm/0.11.8/bin/icm",
+                InstallKind::Homebrew,
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/homebrew/bin/icm",
+                InstallKind::Homebrew,
+            ),
+            ("/usr/bin/icm", InstallKind::SystemPackage),
+            ("/opt/icm/bin/icm", InstallKind::SystemPackage),
+            (
+                "/nix/store/abc-icm-0.11.8/bin/icm",
+                InstallKind::SourceBuild,
+            ),
+            ("/home/u/.cargo/bin/icm", InstallKind::SourceBuild),
+            ("/home/u/src/icm/target/debug/icm", InstallKind::SourceBuild),
+            (
+                "/home/u/src/icm/target/release/icm",
+                InstallKind::SourceBuild,
+            ),
+            ("/home/u/.local/bin/icm", InstallKind::Standalone),
+            ("/usr/local/bin/icm", InstallKind::Standalone),
+        ] {
+            assert_eq!(install_kind(Path::new(path)), kind, "{path}");
+        }
+    }
+
+    /// The real thing, against GitHub: download the latest release, check
+    /// it, and install it over a scratch file. Needs the network, so it only
+    /// runs when asked: `cargo test -p icm-cli installs_the_latest_release
+    /// -- --ignored`.
+    #[test]
+    #[ignore = "downloads the latest release from GitHub"]
+    #[cfg(unix)]
+    fn installs_the_latest_release_over_a_scratch_binary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exe = tmp.path().join("icm");
+        std::fs::write(&exe, "the old binary").unwrap();
+
+        let release = latest_release().unwrap();
+        install_release(&release, &exe).unwrap();
+
+        let out = std::process::Command::new(&exe)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("icm {}", release.version)
+        );
+        assert!(!exe.with_extension("old").exists());
+        assert!(!exe.with_extension("new").exists());
+    }
 
     /// Audit regression: `File::create` follows a symlink pre-placed at
     /// the target path, letting an attacker with write access to the

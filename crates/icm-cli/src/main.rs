@@ -1,4 +1,5 @@
 mod archive;
+mod auto_update;
 // The bench suite embeds ~30 KB of synthetic fixtures (a full fake Rust
 // project) and ships agent-benchmark harness code; none of it belongs in the
 // production binary (audit finding). Compiled only with `--features bench`.
@@ -893,6 +894,11 @@ enum Commands {
         /// Only check if an update is available (don't prompt to apply)
         #[arg(long)]
         check: bool,
+
+        /// The automatic update's background check (`[update] auto`):
+        /// started by icm itself, silent, does nothing while it is off.
+        #[arg(long, hide = true, conflicts_with_all = ["apply", "check"])]
+        background: bool,
     },
 
     /// Launch MCP server (stdio transport for Claude Code)
@@ -2491,6 +2497,17 @@ fn main() -> Result<()> {
     let cfg = config::load_config()?;
     extract::set_limits(cfg.extraction.min_score, cfg.extraction.max_facts);
 
+    // Automatic update (`[update] auto`, off by default): show the pending
+    // line and start the background check when one is due. `upgrade` is the
+    // user (or that check) dealing with updates already.
+    match &cli.command {
+        Commands::Upgrade { .. } => {}
+        Commands::Hook { .. } | Commands::Serve { .. } => {
+            auto_update::on_command(&cfg.update, auto_update::Caller::Program);
+        }
+        _ => auto_update::on_command(&cfg.update, auto_update::Caller::Person),
+    }
+
     #[cfg(feature = "http-api")]
     if let Commands::Serve {
         compact,
@@ -3283,7 +3300,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Config => cmd_config(cli_db, &cfg),
-        Commands::Upgrade { apply, check } => upgrade::cmd_upgrade(apply, check),
+        Commands::Upgrade {
+            apply,
+            check,
+            background,
+        } => {
+            if background {
+                auto_update::run_background(&cfg.update)
+            } else {
+                upgrade::cmd_upgrade(apply, check)
+            }
+        }
         #[cfg(feature = "bench")]
         Commands::Bench { count } => cmd_bench(count),
         #[cfg(feature = "bench")]
@@ -10439,6 +10466,11 @@ fn cmd_config(cli_db: Option<PathBuf>, cfg: &config::Config) -> Result<()> {
         } else {
             println!("  .icm/ (not found)");
         }
+    }
+    println!();
+    println!("[update]");
+    for line in auto_update::describe(&cfg.update) {
+        println!("  {line}");
     }
     println!();
     println!("[memory]");

@@ -239,6 +239,26 @@ max_tokens = 500
 # every project's wake-up.
 include_preferences = true
 
+[update]
+# Automatic update. Read from this file only, never from a project's .icm/.
+#
+#   "off"    (default) icm never looks for a newer release on its own.
+#   "notify" at most once per interval, a background process asks GitHub for
+#            the latest release; a terminal is told when a newer one exists.
+#   "apply"  same, and the newer release is installed, with the checks of
+#            `icm upgrade --apply` (SHA256 of the archive, trial run of the
+#            new binary, rollback). Only a binary installed by install.sh or
+#            unpacked by hand is replaced: with Homebrew, a system package, a
+#            source build or Windows, "apply" behaves like "notify".
+#
+# The check is one anonymous request to api.github.com. Hooks and
+# `icm serve` never print anything about it. ICM_AUTO_UPDATE=off|notify|apply
+# overrides this setting.
+auto = "off"
+
+# Hours between two background checks.
+check_interval_hours = 24
+
 [mcp]
 # MCP server transport: "stdio"
 transport = "stdio"

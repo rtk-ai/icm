@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.9](https://github.com/rtk-ai/icm/compare/icm-v0.11.8...icm-v0.11.9) (2026-12-18)
+
+
+### Features
+
+* **cli:** automatic update, off by default ([e0155a7](https://github.com/rtk-ai/icm/commit/e0155a71be0ed786dbeb9fe89531e9efd25e85fa))
+* **cli:** automatic update, off by default ([a613c18](https://github.com/rtk-ai/icm/commit/a613c188be039bf6f0cee310efecaa6ae72a01c1))
+
 ## [0.11.8](https://github.com/rtk-ai/icm/compare/icm-v0.11.7...icm-v0.11.8) (2026-12-17)
 
 

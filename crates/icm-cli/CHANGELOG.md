@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.10](https://github.com/rtk-ai/icm/compare/icm-v0.11.9...icm-v0.11.10) (2026-12-18)
+
+
+### Bug Fixes
+
+* **uninstall:** never write through an entry already at the temp file name ([a5517fd](https://github.com/rtk-ai/icm/commit/a5517fd0b08d1f203e8dece8db8d0d3a5720a13b))
+* **uninstall:** never write through an entry already at the temp file name ([5dd3853](https://github.com/rtk-ai/icm/commit/5dd38532073f4d80bea1ebe3a03a808b013214a9))
+* **uninstall:** recognise a taken temp name whatever error the system reports ([4958175](https://github.com/rtk-ai/icm/commit/4958175b39106fad5ec3a53242e2516ffae538f7))
+
 ## [0.11.9](https://github.com/rtk-ai/icm/compare/icm-v0.11.8...icm-v0.11.9) (2026-12-18)
 
 

@@ -76,7 +76,6 @@ fn atomic_write_with(
     // Permissions of the file being replaced, when there is one.
     let replaced = std::fs::metadata(path).ok().map(|m| m.permissions());
 
-    let mut last_error = None;
     for suffix in suffixes {
         let mut tmp_name = file_name.to_os_string();
         tmp_name.push(".icm-tmp.");
@@ -86,8 +85,12 @@ fn atomic_write_with(
         let mut file = match create_temp_file(&tmp_path, replaced.as_ref()) {
             Ok(file) => file,
             // Something is already there. It is not ours: leave it alone.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                last_error = Some(e);
+            // The entry is looked up instead of trusting the error kind:
+            // Windows reports a directory at that name as a permission error.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || std::fs::symlink_metadata(&tmp_path).is_ok() =>
+            {
                 continue;
             }
             Err(e) => return Err(e),
@@ -101,12 +104,10 @@ fn atomic_write_with(
         }
         return result;
     }
-    Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("no free temp file name next to {}", path.display()),
-        )
-    }))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free temp file name next to {}", path.display()),
+    ))
 }
 
 /// Create the temp file, and only create it: `create_new` fails on any

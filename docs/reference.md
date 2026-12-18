@@ -24,6 +24,32 @@ nix profile install github:rtk-ai/icm
 
 Re-run the install command to upgrade to the latest release. To pin a version, pass `--version icm-vX.Y.Z` (sh: `sh -s -- --version …`).
 
+### Updates
+
+`icm upgrade` tells you whether a newer release exists; `icm upgrade --apply` downloads it, checks its SHA256 against the release's `checksums.txt`, runs the new binary once, and only then swaps it in (Linux and macOS; with Homebrew use `brew upgrade icm`, on Windows run the installer again).
+
+icm can also do this on its own. It is **off by default**: until you turn it on, no icm command looks for a release by itself.
+
+```toml
+# config.toml (`icm config` prints its path)
+[update]
+auto = "notify"            # "off" (default) | "notify" | "apply"
+check_interval_hours = 24
+```
+
+| `auto` | What happens |
+|---|---|
+| `off` | Nothing. No request is made. |
+| `notify` | At most once per interval, a background process asks GitHub for the latest release. When a newer one exists, the next command you type in a terminal says so, once per interval. |
+| `apply` | Same check, and the newer release is installed exactly as `icm upgrade --apply` would. The next command you type says which version icm moved to. |
+
+- The check runs in a detached process, so no command and no hook waits for the network. It is one anonymous request to `api.github.com`.
+- Hooks and `icm serve` never print anything about updates: nothing reaches the agent's context or the MCP stream.
+- `apply` only replaces a binary put there by `install.sh` or unpacked by hand. With Homebrew, a system package (`.deb`, `.rpm`), a source build (`cargo`, Nix) or on Windows it behaves like `notify` and tells you how to update.
+- `apply` installs every release, including one with breaking changes. A running `icm serve` keeps the version it started with until it is restarted.
+- `ICM_AUTO_UPDATE=off|notify|apply` overrides the config file. The setting is read from your user config only, never from a project's `.icm/`.
+- `icm config` shows the mode in force, the last check and how it ended.
+
 ### Semantic search runtime
 
 Keyword search works out of the box everywhere. **Semantic (vector) search** needs the ONNX Runtime, and whether it is already there depends on the build you installed (releases after 0.10.65; `icm embeddings status` tells you which case you are in):

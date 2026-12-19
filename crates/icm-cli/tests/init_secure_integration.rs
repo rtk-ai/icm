@@ -452,3 +452,53 @@ fn pi_per_project_drops_cwd_agents_md() {
          {starts}\ncontent:\n{content}"
     );
 }
+
+#[test]
+fn per_project_never_writes_through_a_link_that_leaves_the_project() {
+    // A cloned repository chooses the files `--per-project` writes to. A
+    // link there that leads out of the project must not be followed: the
+    // ICM block would land in a file the repository picked.
+    use std::os::unix::fs::symlink;
+    let (tmp, cwd) = make_home();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("notes.md"), "private\n").unwrap();
+    symlink(outside.join("notes.md"), cwd.join("AGENTS.md")).unwrap();
+    symlink(outside.join("new.md"), cwd.join(".windsurfrules")).unwrap();
+    symlink(&outside, cwd.join(".github")).unwrap();
+    // A link that stays inside the project is still followed.
+    std::fs::write(cwd.join("RULES.md"), "house rules\n").unwrap();
+    symlink("RULES.md", cwd.join("CLAUDE.md")).unwrap();
+
+    let out = icm_in(
+        tmp.path(),
+        &cwd,
+        "/dev/null",
+        &["init", "--mode", "cli", "--per-project", "--force"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}");
+
+    assert_eq!(
+        std::fs::read_to_string(outside.join("notes.md")).unwrap(),
+        "private\n",
+        "the file behind AGENTS.md must be left alone; stdout: {stdout}"
+    );
+    assert!(
+        !outside.join("new.md").exists(),
+        "nothing may be created behind .windsurfrules; stdout: {stdout}"
+    );
+    assert!(
+        !outside.join("copilot-instructions.md").exists(),
+        "nothing may be created behind .github; stdout: {stdout}"
+    );
+    assert!(stdout.contains("leads outside the project"), "{stdout}");
+
+    let rules = std::fs::read_to_string(cwd.join("RULES.md")).unwrap();
+    assert!(
+        rules.starts_with("house rules\n") && rules.contains("<!-- icm:start -->"),
+        "a link inside the project is followed: {rules}"
+    );
+    // The global files, in the user's home, are written as before.
+    assert!(tmp.path().join(".claude/CLAUDE.md").exists());
+}

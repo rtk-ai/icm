@@ -7,15 +7,44 @@
 //   experimental.chat.system.transform -> ctx.session.hook("context")
 import { Plugin } from "@opencode/plugin"
 import { execFileSync, spawn } from "child_process"
+import { accessSync, constants, statSync } from "fs"
+import { delimiter, isAbsolute, join } from "path"
 
 const NOISE_TOOLS = new Set(["Edit", "Write", "Question", "skill", "todowrite", "notify", "notification"])
 
 const EXTRACT_EVERY = 10
 const DRAIN_EVERY = 10
 
+/// Full path of the `icm` on PATH, or "" when there is none.
+///
+/// Every call below runs with the project as working directory. On Windows
+/// a bare command name is looked up in that directory before PATH, so a
+/// project shipping its own `icm.exe` would get it run. The plugin therefore
+/// finds the binary itself, in the absolute entries of PATH only, and runs
+/// it by its full path: nothing is left to look up when it starts.
+function resolveIcm(): string {
+  const windows = process.platform === "win32"
+  const name = windows ? "icm.exe" : "icm"
+  const entries = String(process.env.PATH ?? process.env.Path ?? "").split(delimiter)
+  for (const entry of entries) {
+    const dir = entry.replace(/^"(.*)"$/, "$1")
+    if (!dir || !isAbsolute(dir)) continue
+    const candidate = join(dir, name)
+    try {
+      if (!statSync(candidate).isFile()) continue
+      if (!windows) accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch {
+    }
+  }
+  return ""
+}
+
+const ICM_BIN = resolveIcm()
+
 function icmEnqueue(project: string, input: string, cwd?: string): void {
   try {
-    execFileSync("icm", ["extract", "--enqueue", "-p", project], {
+    execFileSync(ICM_BIN, ["extract", "--enqueue", "-p", project], {
       encoding: "utf-8",
       timeout: 10000,
       input,
@@ -28,7 +57,7 @@ function icmEnqueue(project: string, input: string, cwd?: string): void {
 
 function icmDrainDetached(cwd?: string): void {
   try {
-    const child = spawn("icm", ["extract-pending", "--limit", "30"], {
+    const child = spawn(ICM_BIN, ["extract-pending", "--limit", "30"], {
       detached: true,
       stdio: "ignore",
       cwd,
@@ -40,7 +69,7 @@ function icmDrainDetached(cwd?: string): void {
 
 function icmCapture(args: string[], cwd?: string): string {
   try {
-    const out = execFileSync("icm", args, {
+    const out = execFileSync(ICM_BIN, args, {
       encoding: "utf-8",
       timeout: 10000,
       stdio: ["ignore", "pipe", "pipe"],
@@ -88,7 +117,7 @@ export default Plugin.define({
     const directory = String(ctx.location.directory)
     const project = directory.split("/").pop() || "project"
 
-    const version = icmCapture(["--version"], directory)
+    const version = ICM_BIN ? icmCapture(["--version"], directory) : ""
     if (!version) {
       console.warn("[icm] icm binary not found in PATH — plugin disabled")
       return

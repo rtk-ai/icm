@@ -22188,6 +22188,21 @@ mod project_write_tests {
 mod opencode_plugin_tests {
     use super::*;
 
+    /// The plugins run `icm` with the project as working directory. On
+    /// Windows a bare command name is looked up there before PATH, so a
+    /// project could ship its own `icm.exe`: they must run it by the full
+    /// path they resolved themselves.
+    #[test]
+    fn the_plugins_never_run_icm_by_its_bare_name() {
+        for major in [Some(1), Some(2)] {
+            let (plugin, api) = opencode_plugin_for(major);
+            for bare in ["execFileSync(\"icm\"", "spawn(\"icm\"", "$`icm"] {
+                assert!(!plugin.contains(bare), "{api} plugin runs {bare}");
+            }
+            assert!(plugin.contains("function resolveIcm()"), "{api}");
+        }
+    }
+
     #[test]
     fn the_plugin_follows_the_opencode_major_version() {
         assert_eq!(parse_major_version("opencode v2.0.29\n"), Some(2));

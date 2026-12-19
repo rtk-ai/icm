@@ -119,8 +119,14 @@ fn the_plugins_run_the_icm_from_path_not_the_one_in_the_project() {
     };
 
     let tmp = tempfile::tempdir().unwrap();
-    // Canonical, so that `.` in PATH and the project resolve the same way.
-    let root = tmp.path().canonicalize().unwrap();
+    // Canonical on Unix, so that `.` in PATH and the project resolve the
+    // same way. Not on Windows: the `\\?\C:\...` form it gives there is one
+    // node cannot load a script from.
+    let root = if cfg!(windows) {
+        tmp.path().to_path_buf()
+    } else {
+        tmp.path().canonicalize().unwrap()
+    };
     let project = root.join("project");
     let host = root.join("host");
     let stub = host.join("node_modules/@opencode/plugin");

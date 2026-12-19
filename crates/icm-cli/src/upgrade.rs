@@ -295,7 +295,21 @@ pub(crate) enum InstallKind {
 }
 
 /// Classify the installation `exe` belongs to.
+///
+/// `exe` is often a link: Homebrew on an Intel Mac starts `icm` as
+/// `/usr/local/bin/icm`, a link into its Cellar, and macOS reports that
+/// name, not the file behind it. The place the binary really is decides;
+/// when that says nothing, the name it was started under does.
 pub(crate) fn install_kind(exe: &Path) -> InstallKind {
+    let named = install_kind_of_path(exe);
+    match std::fs::canonicalize(exe).map(|real| install_kind_of_path(&real)) {
+        Ok(real) if real != InstallKind::Standalone => real,
+        _ => named,
+    }
+}
+
+/// What a path alone tells, links not followed.
+fn install_kind_of_path(exe: &Path) -> InstallKind {
     let path = exe.to_string_lossy();
     if path.contains("/Cellar/") || path.contains("/homebrew/") {
         InstallKind::Homebrew
@@ -545,8 +559,36 @@ mod tests {
             ("/home/u/.local/bin/icm", InstallKind::Standalone),
             ("/usr/local/bin/icm", InstallKind::Standalone),
         ] {
-            assert_eq!(install_kind(Path::new(path)), kind, "{path}");
+            assert_eq!(install_kind_of_path(Path::new(path)), kind, "{path}");
         }
+    }
+
+    /// Homebrew on an Intel Mac: `/usr/local/bin/icm` is a link into the
+    /// Cellar, and the name alone looks like a standalone copy.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_is_classified_by_where_the_binary_really_is() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (real_dir, link, kind) in [
+            ("Cellar/icm/0.11.10/bin", "brewed", InstallKind::Homebrew),
+            ("src/icm/target/release", "built", InstallKind::SourceBuild),
+            ("tools/icm-0.11.10", "unpacked", InstallKind::Standalone),
+        ] {
+            let real_dir = tmp.path().join(real_dir);
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(real_dir.join("icm"), b"binary").unwrap();
+            let link = bin.join(link);
+            symlink(real_dir.join("icm"), &link).unwrap();
+            assert_eq!(install_kind_of_path(&link), InstallKind::Standalone);
+            assert_eq!(install_kind(&link), kind, "{}", link.display());
+        }
+        // A link that leads nowhere is judged by its name.
+        let dangling = bin.join("gone");
+        symlink(tmp.path().join("Cellar/none/icm"), &dangling).unwrap();
+        assert_eq!(install_kind(&dangling), InstallKind::Standalone);
     }
 
     /// The real thing, against GitHub: download the latest release, check

@@ -7230,10 +7230,10 @@ fn cmd_init(
 
         let icm_block = "\
 <!-- icm:start -->\n\
-## Persistent memory (ICM) — MANDATORY\n\
+## Persistent memory (ICM)\n\
 \n\
 This project uses [ICM](https://github.com/rtk-ai/icm) for persistent memory across sessions.\n\
-You MUST use it actively. Not optional.\n\
+Recall before starting work and store as you go, so the next session starts from what this one learned.\n\
 \n\
 ### Recall (before starting work)\n\
 ```bash\n\
@@ -7242,15 +7242,14 @@ icm recall \"query\" -t \"topic-name\"        # filter by topic\n\
 icm recall-context \"query\" --limit 5      # formatted for prompt injection\n\
 ```\n\
 \n\
-### Store — MANDATORY triggers\n\
-You MUST call `icm store` when ANY of the following happens:\n\
+### Store\n\
+Call `icm store` when one of these happens:\n\
 1. **Error resolved** → `icm store -t errors-resolved -c \"description\" -i high -k \"keyword1,keyword2\"`\n\
 2. **Architecture/design decision** → `icm store -t decisions-{project} -c \"description\" -i high`\n\
 3. **User preference discovered** → `icm store -t preferences -c \"description\" -i critical`\n\
 4. **Significant task completed** → `icm store -t context-{project} -c \"summary of work done\" -i high`\n\
-5. **Conversation exceeds ~20 tool calls without a store** → store a progress summary\n\
 \n\
-Do this BEFORE responding to the user. Not after. Not later. Immediately.\n\
+Store before you reply to the user, so the note survives if the session ends.\n\
 \n\
 Do NOT store: trivial details, info already in this file, ephemeral state (build logs, git status).\n\
 \n\
@@ -7494,21 +7493,20 @@ globs:
 alwaysApply: true
 ---
 
-This project uses ICM (Infinite Context Memory) for persistent memory. Usage is MANDATORY.
+This project uses ICM (Infinite Context Memory) for persistent memory.
 
 **Recall** — at the start of each task, search for relevant past context:
 ```bash
 icm recall \"query\"
 ```
 
-**Store** — you MUST store when any of these happens:
+**Store** — store when one of these happens:
 1. Error resolved → `icm store -t errors-resolved -c \"description\" -i high`
 2. Architecture decision → `icm store -t decisions-{project} -c \"description\" -i high`
 3. User preference discovered → `icm store -t preferences -c \"description\" -i critical`
 4. Significant task completed → `icm store -t context-{project} -c \"summary\" -i high`
-5. Conversation exceeds ~20 tool calls without a store → store progress summary
 
-Do this BEFORE responding to the user. Not optional.
+Store before you reply to the user, so the note survives if the session ends.
 ";
         let cursor_icm_rule = for_this_shell(cursor_icm_rule);
         let cursor_icm_rule: &str = &cursor_icm_rule;

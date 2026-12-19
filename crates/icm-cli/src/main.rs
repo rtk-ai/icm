@@ -7354,6 +7354,10 @@ icm topics                                # list all topics\n\
                     _ => None,
                 };
                 if let Some(p) = cwd_path {
+                    if let Some(reason) = project_write_refusal(&cwd, &p) {
+                        println!("[cli] {label:<16} (cwd) {} skipped ({reason})", p.display());
+                        continue;
+                    }
                     if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                         &p,
                         label,
@@ -7374,6 +7378,10 @@ icm topics                                # list all topics\n\
             }
             if !force && !detect_tool(detect, &home, &vscode_data) {
                 println!("[cli] {label:<16} skipped (not detected)");
+                continue;
+            }
+            if let Some(reason) = project_write_refusal(&cwd, path) {
+                println!("[cli] {label:<16} {} skipped ({reason})", path.display());
                 continue;
             }
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
@@ -8130,6 +8138,38 @@ fn command_text_for(text: &str, windows: bool) -> std::borrow::Cow<'_, str> {
         out.push_str(&rest.replace("`icm ", "`icm.exe "));
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Why `icm init --per-project` must not write `path`, a file it places
+/// inside `project`; `None` when it may.
+///
+/// The project's files are not the user's: a cloned repository chooses them.
+/// A symbolic link at `path`, or at one of its directories, would send the
+/// write to wherever the link leads, so a write is only made when it lands
+/// inside the project. A link that stays inside it (`CLAUDE.md` pointing at
+/// `AGENTS.md`) is followed as before. Files under the user's home are not
+/// checked this way: a link there is the user's own.
+fn project_write_refusal(project: &Path, path: &Path) -> Option<String> {
+    let Ok(root) = project.canonicalize() else {
+        return Some(format!("cannot resolve {}", project.display()));
+    };
+    // The file itself when something is there (a link that leads nowhere
+    // counts), or else the nearest directory that exists.
+    let existing = path
+        .ancestors()
+        .find(|entry| entry.symlink_metadata().is_ok())?;
+    match existing.canonicalize() {
+        Ok(real) if real.starts_with(&root) => None,
+        Ok(real) => Some(format!(
+            "{} leads outside the project, to {}",
+            existing.display(),
+            real.display()
+        )),
+        Err(_) => Some(format!(
+            "{} is a symbolic link that leads nowhere",
+            existing.display()
+        )),
+    }
 }
 
 /// Inject ICM instruction block into a markdown file (CLAUDE.md, AGENTS.md, GEMINI.md, etc.)
@@ -22062,8 +22102,106 @@ mod conversation_queue_tests {
 }
 
 #[cfg(test)]
+mod project_write_tests {
+    use super::*;
+
+    #[test]
+    fn plain_and_missing_project_files_may_be_written() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "mine\n").unwrap();
+        for file in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            ".kilocode/rules/icm.md",
+        ] {
+            assert_eq!(
+                project_write_refusal(&project, &project.join(file)),
+                None,
+                "{file}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_stays_in_the_project_is_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir_all(project.join("docs")).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "mine\n").unwrap();
+        symlink("AGENTS.md", project.join("CLAUDE.md")).unwrap();
+        symlink("docs", project.join(".github")).unwrap();
+        assert_eq!(
+            project_write_refusal(&project, &project.join("CLAUDE.md")),
+            None
+        );
+        assert_eq!(
+            project_write_refusal(&project, &project.join(".github/copilot-instructions.md")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leaves_the_project_is_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("proj");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.md"), "private\n").unwrap();
+
+        // The file itself is a link to a file elsewhere.
+        symlink(outside.join("notes.md"), project.join("AGENTS.md")).unwrap();
+        // A link to a file that does not exist yet: writing would create it.
+        symlink(outside.join("new.md"), project.join(".windsurfrules")).unwrap();
+        // A directory of the path is a link: the file would land elsewhere.
+        symlink(&outside, project.join(".github")).unwrap();
+        // A relative link that climbs out.
+        symlink("../outside/notes.md", project.join("CLAUDE.md")).unwrap();
+
+        for file in [
+            "AGENTS.md",
+            ".windsurfrules",
+            ".github/copilot-instructions.md",
+            "CLAUDE.md",
+        ] {
+            assert!(
+                project_write_refusal(&project, &project.join(file)).is_some(),
+                "{file} must be refused"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("notes.md")).unwrap(),
+            "private\n"
+        );
+        assert!(!outside.join("new.md").exists());
+    }
+}
+
+#[cfg(test)]
 mod opencode_plugin_tests {
     use super::*;
+
+    /// The plugins run `icm` with the project as working directory. On
+    /// Windows a bare command name is looked up there before PATH, so a
+    /// project could ship its own `icm.exe`: they must run it by the full
+    /// path they resolved themselves.
+    #[test]
+    fn the_plugins_never_run_icm_by_its_bare_name() {
+        for major in [Some(1), Some(2)] {
+            let (plugin, api) = opencode_plugin_for(major);
+            for bare in ["execFileSync(\"icm\"", "spawn(\"icm\"", "$`icm"] {
+                assert!(!plugin.contains(bare), "{api} plugin runs {bare}");
+            }
+            assert!(plugin.contains("function resolveIcm()"), "{api}");
+        }
+    }
 
     #[test]
     fn the_plugin_follows_the_opencode_major_version() {

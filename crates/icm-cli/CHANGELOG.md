@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.11.11](https://github.com/rtk-ai/icm/compare/icm-v0.11.10...icm-v0.11.11) (2026-12-19)
+
+
+### Bug Fixes
+
+* **init:** keep --per-project writes inside the project ([a5915e9](https://github.com/rtk-ai/icm/commit/a5915e9f251c04842fbf824f28fc19180882ae94))
+* **opencode:** run icm by its full path from the plugins ([3d85d0f](https://github.com/rtk-ai/icm/commit/3d85d0f062321eec72c3125899b29fe2916856f4))
+* three security follow-ups (per-project init links, linked binary detection, OpenCode plugins) ([834ddb7](https://github.com/rtk-ai/icm/commit/834ddb77345d1e66e3166c9ec3219c9dcbf0f957))
+* **upgrade:** classify a linked binary by where it really is ([6127206](https://github.com/rtk-ai/icm/commit/6127206a712d3228a2118f0b35b50ef0260f3fc3))
+
 ## [0.11.10](https://github.com/rtk-ai/icm/compare/icm-v0.11.9...icm-v0.11.10) (2026-12-18)
 
 

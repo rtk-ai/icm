@@ -328,7 +328,7 @@ icm embed --topic "decisions" # Only one topic
 | Tool | What it does |
 |------|-------------|
 | `icm_memory_store` | Store a memory. Auto-dedup: >85% similar in same topic → update. Warns at >7 entries. |
-| `icm_memory_recall` | Search by query. Filters: `topic`, `keyword`, `project`, `limit` (1 to 20). `max_tokens` returns as many of the best matches as fit in a token budget instead. Auto-decay if >24h. |
+| `icm_memory_recall` | Search by query. Filters: `topic`, `keyword`, `project`, `limit` (1 to 20). `max_tokens` returns as many of the best matches as fit in a token budget instead. When the budget leaves matches out, a second content block says how many. Auto-decay if >24h. |
 | `icm_memory_update` | Edit content, importance, or keywords of an existing memory by ID. |
 | `icm_memory_forget` | Delete a memory by ID. |
 | `icm_memory_consolidate` | Replace the memories you list (`ids`) with a summary you wrote from them. Called with only `topic`, it replaces nothing and lists the topic's memories with their ids. |

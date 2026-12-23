@@ -271,6 +271,18 @@ pub(crate) fn build_locations(d: &DirContext) -> Vec<LocationSpec> {
         purge_data_only: false,
     });
 
+    // --- Antigravity (~/.gemini/antigravity/mcp_config.json) ---
+    specs.push(LocationSpec {
+        label: "Antigravity MCP",
+        path: d.gemini_dir.join("antigravity/mcp_config.json"),
+        kind: K::JsonConfig {
+            servers_key: Some("mcpServers"),
+            has_hooks: false,
+            hooks_field: F::Command,
+        },
+        purge_data_only: false,
+    });
+
     // --- Copilot CLI (separate mcp + settings files, bash top-level hooks) ---
     specs.push(LocationSpec {
         label: "Copilot CLI MCP",
@@ -641,6 +653,7 @@ mod tests {
             "Codex CLI AGENTS.md",
             "Gemini CLI",
             "Gemini CLI GEMINI.md",
+            "Antigravity MCP",
             "Copilot CLI MCP",
             "Copilot CLI hooks",
             "Cursor MCP",

@@ -183,7 +183,7 @@ impl TranscriptStore for SqliteStore {
         // than raw FK failure.
         let session_exists: bool = conn
             .query_row(
-                "SELECT COUNT(*) > 0 FROM sessions WHERE id = ?1",
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
                 params![session_id],
                 |r| r.get(0),
             )
@@ -504,6 +504,81 @@ impl TranscriptStore for SqliteStore {
             top_sessions,
             oldest,
             newest,
+        })
+    }
+}
+
+impl SqliteStore {
+    /// Delete transcript messages older than `days` days, remove any sessions
+    /// left with no messages, rebuild `messages_fts`, and run `VACUUM`.
+    ///
+    /// When `dry_run` is true, returns the counts that would be deleted
+    /// without modifying the database.
+    pub fn prune_older_than(&self, days: u32, dry_run: bool) -> IcmResult<TranscriptPruneStats> {
+        let cutoff = (Utc::now() - chrono::Duration::days(i64::from(days))).to_rfc3339();
+        let conn = &self.conn;
+
+        if dry_run {
+            let messages_deleted: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE ts < ?1",
+                    params![cutoff],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(db_err)? as usize;
+            let sessions_deleted: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions s
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.ts >= ?1
+                     )",
+                    params![cutoff],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(db_err)? as usize;
+            return Ok(TranscriptPruneStats {
+                messages_deleted,
+                sessions_deleted,
+            });
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+        let counts = (|| -> IcmResult<(usize, usize)> {
+            let messages_deleted = conn
+                .execute("DELETE FROM messages WHERE ts < ?1", params![cutoff])
+                .map_err(db_err)?;
+            let sessions_deleted = conn
+                .execute(
+                    "DELETE FROM sessions
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM messages m WHERE m.session_id = sessions.id
+                     )",
+                    [],
+                )
+                .map_err(db_err)?;
+            Ok((messages_deleted, sessions_deleted))
+        })();
+
+        let (messages_deleted, sessions_deleted) = match counts {
+            Ok(c) => {
+                conn.execute_batch("COMMIT;").map_err(db_err)?;
+                c
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        };
+
+        if messages_deleted > 0 || sessions_deleted > 0 {
+            conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');")
+                .map_err(db_err)?;
+            conn.execute_batch("VACUUM;").map_err(db_err)?;
+        }
+
+        Ok(TranscriptPruneStats {
+            messages_deleted,
+            sessions_deleted,
         })
     }
 }

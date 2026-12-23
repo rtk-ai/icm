@@ -290,4 +290,94 @@ fn test_transcript_messages_chronological() {
     assert_eq!(got, ids);
 }
 
+#[test]
+fn test_transcript_prune_older_than_dry_run_and_apply() {
+    let store = test_store();
+    let old_sess = store.create_session("cli", Some("old"), None).unwrap();
+    let mixed_sess = store.create_session("cli", Some("mixed"), None).unwrap();
+    let empty_sess = store.create_session("cli", Some("empty"), None).unwrap();
+
+    let m_old_only = store
+        .record_message(&old_sess, Role::User, "obsoleteneedle", None, None, None)
+        .unwrap();
+    let m_mixed_old = store
+        .record_message(&mixed_sess, Role::User, "staleentry", None, None, None)
+        .unwrap();
+    let m_mixed_new = store
+        .record_message(&mixed_sess, Role::User, "freshneedle", None, None, None)
+        .unwrap();
+
+    let old_ts = (Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+    let new_ts = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    store
+        .conn
+        .execute(
+            "UPDATE messages SET ts = ?1 WHERE id IN (?2, ?3)",
+            params![old_ts, m_old_only, m_mixed_old],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE messages SET ts = ?1 WHERE id = ?2",
+            params![new_ts, m_mixed_new],
+        )
+        .unwrap();
+
+    // Dry run reports exact counts without modifying anything.
+    let dry = store.prune_older_than(30, true).unwrap();
+    assert_eq!(
+        dry,
+        TranscriptPruneStats {
+            messages_deleted: 2,
+            sessions_deleted: 2, // old_sess (all messages old) + empty_sess (no messages)
+        }
+    );
+    assert!(store.get_session(&old_sess).unwrap().is_some());
+    assert!(store.get_session(&empty_sess).unwrap().is_some());
+    assert_eq!(
+        store
+            .list_session_messages(&mixed_sess, 10, 0)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Real prune deletes the old messages and orphaned sessions, rebuilds FTS, VACUUMs.
+    let pruned = store.prune_older_than(30, false).unwrap();
+    assert_eq!(pruned, dry);
+    assert!(store.get_session(&old_sess).unwrap().is_none());
+    assert!(store.get_session(&empty_sess).unwrap().is_none());
+    assert!(store.get_session(&mixed_sess).unwrap().is_some());
+
+    let remaining = store.list_session_messages(&mixed_sess, 10, 0).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, m_mixed_new);
+
+    // FTS index stays in sync after delete + rebuild.
+    assert!(
+        store
+            .search_transcripts("obsoleteneedle", None, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_transcripts("staleentry", None, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_transcripts("freshneedle", None, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Second run is a clean no-op.
+    let second = store.prune_older_than(30, false).unwrap();
+    assert_eq!(second, TranscriptPruneStats::default());
+}
+
 // Hook telemetry

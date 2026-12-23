@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.11](https://github.com/rtk-ai/icm/compare/icm-v0.11.10...icm-v0.11.11) (2026-12-23)
+
+
+### Bug Fixes
+
+* **deps:** enable fancy-regex and rustls ort backend for fastembed 7.8 ([4405f4f](https://github.com/rtk-ai/icm/commit/4405f4f36d7c5d293870b5ef9a539223a2a5dac7))
+* **deps:** pin fastembed to =7.1.1 to keep ort-sys 2.0.0-rc.13 ([de134f4](https://github.com/rtk-ai/icm/commit/de134f42b8b8496c9846edbe9cef2af7d1ab6cb7))
+* **init:** keep --per-project writes inside the project ([a5915e9](https://github.com/rtk-ai/icm/commit/a5915e9f251c04842fbf824f28fc19180882ae94))
+* **mcp:** say when max_tokens leaves recall matches out ([86fd444](https://github.com/rtk-ai/icm/commit/86fd444472c41ce776f2bdf6ce66cb1a7c390e12))
+* **mcp:** say when max_tokens leaves recall matches out ([2ef8458](https://github.com/rtk-ai/icm/commit/2ef8458553a69a1e70ef8489603f5d448ddecf64))
+* **opencode:** run icm by its full path from the plugins ([3d85d0f](https://github.com/rtk-ai/icm/commit/3d85d0f062321eec72c3125899b29fe2916856f4))
+* three security follow-ups (per-project init links, linked binary detection, OpenCode plugins) ([834ddb7](https://github.com/rtk-ai/icm/commit/834ddb77345d1e66e3166c9ec3219c9dcbf0f957))
+* **upgrade:** classify a linked binary by where it really is ([6127206](https://github.com/rtk-ai/icm/commit/6127206a712d3228a2118f0b35b50ef0260f3fc3))
+
 ## [0.11.10](https://github.com/rtk-ai/icm/compare/icm-v0.11.9...icm-v0.11.10) (2026-12-18)
 
 

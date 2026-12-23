@@ -7354,8 +7354,8 @@ icm topics                                # list all topics\n\
         ];
 
         // Project-only write targets (no global equivalent at the tool):
-        // Copilot, Windsurf, Aider only support per-project context
-        // files. Skipped unless --per-project is given.
+        // Copilot, Windsurf, Aider, Kimi, and Cline only support
+        // per-project context files. Skipped unless --per-project is given.
         let project_only_files: Vec<(&str, &str, PathBuf)> = vec![
             (
                 "Copilot",
@@ -7364,6 +7364,8 @@ icm topics                                # list all topics\n\
             ),
             ("Windsurf", "Windsurf", cwd.join(".windsurfrules")),
             ("Aider", "Aider", cwd.join(".aider.conventions.md")),
+            ("Kimi", "Kimi", cwd.join("AGENTS.md")),
+            ("Cline", "Cline", cwd.join(".clinerules")),
         ];
 
         for (label, detect, path) in &global_files {
@@ -7584,6 +7586,36 @@ Store before you reply to the user, so the note survives if the session ends.
             install_skill(&roo_rules_dir, "icm.md", cursor_icm_rule, "Roo Code rule")?;
         } else {
             println!("[skill] {:<16} skipped (not detected)", "Roo Code");
+        }
+
+        // Kilo Code: <cwd>/.kilocode/rules/icm.md (per-project only)
+        if !per_project {
+            println!(
+                "[skill] {:<16} skipped (project-level only — pass --per-project)",
+                "Kilo Code"
+            );
+        } else if force || detect_tool("Kilo Code", &home, &vscode_data) {
+            let cwd = std::env::current_dir().context("failed to get current directory")?;
+            let kilo_rules_dir = cwd.join(".kilocode/rules");
+            let kilo_rule_path = kilo_rules_dir.join("icm.md");
+            if let Some(reason) = project_write_refusal(&cwd, &kilo_rule_path) {
+                println!(
+                    "[skill] {:<16} {} skipped ({reason})",
+                    "Kilo Code",
+                    kilo_rule_path.display()
+                );
+            } else {
+                if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                    &kilo_rule_path,
+                    "Kilo Code rule",
+                    install_manifest::EntryKind::OwnedFile,
+                ) {
+                    manifest.record(e);
+                }
+                install_skill(&kilo_rules_dir, "icm.md", cursor_icm_rule, "Kilo Code rule")?;
+            }
+        } else {
+            println!("[skill] {:<16} skipped (not detected)", "Kilo Code");
         }
 
         // Amp: ~/.config/amp/skills/
@@ -8083,6 +8115,47 @@ description: ICM persistent memory — /{name}
             println!("[hook] Hermes plugin: {status}");
         } else {
             println!("[hook] {:<16} skipped (not detected)", "Hermes");
+        }
+
+        // --- Factory Droid hooks (~/.factory/hooks.json) ---
+        let droid_hooks_path = PathBuf::from(&home).join(".factory/hooks.json");
+        if force || detect_tool("Factory Droid", &home, &vscode_data) {
+            if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                &droid_hooks_path,
+                "Factory Droid hooks",
+                install_manifest::EntryKind::JsonHooks,
+            ) {
+                manifest.record(e);
+            }
+            let status = inject_droid_hook(&droid_hooks_path, &icm_bin_str, force)?;
+            println!("[hook] Factory Droid PreToolUse (auto-allow): {status}");
+        } else {
+            println!("[hook] {:<16} skipped (not detected)", "Factory Droid");
+        }
+
+        // --- Trae hooks (~/.trae/hooks.json or <cwd>/.trae/hooks.json with --per-project) ---
+        if force || detect_tool("Trae", &home, &vscode_data) {
+            let cwd = std::env::current_dir().context("failed to get current directory")?;
+            let path = trae_hooks_path(&home, &cwd, per_project);
+            if per_project && let Some(reason) = project_write_refusal(&cwd, &path) {
+                println!(
+                    "[hook] {:<16} {} skipped ({reason})",
+                    "Trae",
+                    path.display()
+                );
+            } else {
+                if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                    &path,
+                    "Trae hooks",
+                    install_manifest::EntryKind::JsonHooks,
+                ) {
+                    manifest.record(e);
+                }
+                let status = inject_trae_hook(&path, &icm_bin_str, force)?;
+                println!("[hook] Trae PreToolUse (auto-allow): {status}");
+            }
+        } else {
+            println!("[hook] {:<16} skipped (not detected)", "Trae");
         }
 
         // --- Pi (pi.dev) hooks need a TypeScript extension against the
@@ -8895,6 +8968,18 @@ fn hook_targets(home: &str) -> Vec<DoctorTarget> {
                 "userPromptSubmitted",
             ],
             field: HookCommandField::BashTopLevel,
+        },
+        DoctorTarget {
+            label: "Factory Droid",
+            path: PathBuf::from(home).join(".factory/hooks.json"),
+            events: &["PreToolUse"],
+            field: HookCommandField::Command,
+        },
+        DoctorTarget {
+            label: "Trae",
+            path: PathBuf::from(home).join(".trae/hooks.json"),
+            events: &["PreToolUse"],
+            field: HookCommandField::Command,
         },
     ]
 }
@@ -9715,6 +9800,42 @@ fn inject_settings_hook(
     Ok("configured".into())
 }
 
+/// Register ICM's `PreToolUse` hook (matcher `Execute`) in Factory Droid's
+/// `~/.factory/hooks.json`, preserving any existing entries.
+fn inject_droid_hook(hooks_path: &Path, icm_bin: &str, force: bool) -> Result<String> {
+    inject_settings_hook(
+        &hooks_path.to_path_buf(),
+        "PreToolUse",
+        &format!("{icm_bin} hook pre"),
+        Some("Execute"),
+        &["icm-pretool", "icm hook pre"],
+        force,
+    )
+}
+
+/// Resolve Trae's `hooks.json` path (global `~/.trae/hooks.json` or project
+/// `<cwd>/.trae/hooks.json` when `--per-project` is set).
+fn trae_hooks_path(home: &str, cwd: &Path, per_project: bool) -> PathBuf {
+    if per_project {
+        cwd.join(".trae/hooks.json")
+    } else {
+        PathBuf::from(home).join(".trae/hooks.json")
+    }
+}
+
+/// Register ICM's `PreToolUse` hook in Trae's `hooks.json`, preserving any
+/// existing entries.
+fn inject_trae_hook(hooks_path: &Path, icm_bin: &str, force: bool) -> Result<String> {
+    inject_settings_hook(
+        &hooks_path.to_path_buf(),
+        "PreToolUse",
+        &format!("{icm_bin} hook pre"),
+        None,
+        &["icm-pretool", "icm hook pre"],
+        force,
+    )
+}
+
 /// Inject ICM hook into Codex CLI hooks.json for a given event name.
 /// Codex uses a separate `~/.codex/hooks.json` file (not inside config.toml).
 /// Format is the same as Claude Code: `{ "hooks": { "EventName": [ { "matcher": ..., "hooks": [...] } ] } }`.
@@ -10084,6 +10205,12 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
         // Hermes Agent (NousResearch/hermes-agent) — check the binary,
         // falling back to ~/.hermes. See issue #552.
         "Hermes" => binary_in_path("hermes") || h.join(".hermes").exists(),
+        // Factory Droid CLI: binary or ~/.factory config directory.
+        "Factory Droid" => binary_in_path("droid") || h.join(".factory").exists(),
+        // Trae IDE/CLI: binary or ~/.trae / ~/.trae-cn config directory.
+        "Trae" => binary_in_path("trae") || h.join(".trae").exists() || h.join(".trae-cn").exists(),
+        // Kimi AI CLI.
+        "Kimi" => binary_in_path("kimi"),
         _ => true,
     }
 }
@@ -16334,6 +16461,207 @@ mod inject_settings_hook_tests {
         assert_eq!(
             cfg["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap(),
             "Bash"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rtk_agent_parity_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn read_json(path: &Path) -> Value {
+        let raw = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn droid_hook_sets_execute_matcher_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".factory/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "customKey": true,
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Read",
+                        "hooks": [{ "type": "command", "command": "/usr/local/bin/other-hook" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = inject_droid_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(status, "configured");
+
+        let cfg = read_json(&path);
+        assert_eq!(cfg["customKey"], true);
+        let pre = cfg["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/other-hook");
+        assert_eq!(pre[1]["matcher"], "Execute");
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            "/opt/homebrew/bin/icm hook pre"
+        );
+
+        let second = inject_droid_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(second, "already configured");
+        assert_eq!(
+            read_json(&path)["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn droid_hook_force_updates_stale_path() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".factory/hooks.json");
+
+        inject_droid_hook(&path, "/old/target/icm", false).unwrap();
+        let stale = inject_droid_hook(&path, "/new/bin/icm", false).unwrap();
+        assert!(stale.contains("stale path"), "unexpected status: {stale}");
+
+        let updated = inject_droid_hook(&path, "/new/bin/icm", true).unwrap();
+        assert!(
+            updated.starts_with("updated"),
+            "unexpected status: {updated}"
+        );
+        let cfg = read_json(&path);
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/new/bin/icm hook pre"
+        );
+    }
+
+    #[test]
+    fn trae_hook_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".trae/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "hooks": [{ "type": "command", "command": "/usr/local/bin/other" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = inject_trae_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(status, "configured");
+
+        let cfg = read_json(&path);
+        assert_eq!(
+            cfg["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "/usr/local/bin/other"
+        );
+        assert!(cfg["hooks"]["PreToolUse"][0].get("matcher").is_none());
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/opt/homebrew/bin/icm hook pre"
+        );
+
+        let second = inject_trae_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(second, "already configured");
+        assert_eq!(
+            read_json(&path)["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn trae_hooks_path_respects_per_project_flag() {
+        let home = "/tmp/fake-home";
+        let cwd = Path::new("/tmp/fake-project");
+        assert_eq!(
+            trae_hooks_path(home, cwd, false),
+            PathBuf::from("/tmp/fake-home/.trae/hooks.json")
+        );
+        assert_eq!(
+            trae_hooks_path(home, cwd, true),
+            PathBuf::from("/tmp/fake-project/.trae/hooks.json")
+        );
+    }
+
+    #[test]
+    fn detect_tool_recognizes_droid_and_trae_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let vscode_data = home.join("vscode");
+
+        std::fs::create_dir_all(home.join(".factory")).unwrap();
+        assert!(detect_tool(
+            "Factory Droid",
+            home.to_str().unwrap(),
+            &vscode_data
+        ));
+
+        std::fs::create_dir_all(home.join(".trae-cn")).unwrap();
+        assert!(detect_tool("Trae", home.to_str().unwrap(), &vscode_data));
+
+        std::fs::remove_dir_all(home.join(".trae-cn")).unwrap();
+        std::fs::create_dir_all(home.join(".trae")).unwrap();
+        assert!(detect_tool("Trae", home.to_str().unwrap(), &vscode_data));
+    }
+
+    #[test]
+    fn inject_icm_block_clinerules_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let clinerules = tmp.path().join(".clinerules");
+        std::fs::write(&clinerules, "# My project rules\nAlways use tabs.\n").unwrap();
+
+        let block = "<!-- icm:start -->\n## Persistent memory (ICM)\n<!-- icm:end -->";
+        let status = inject_icm_block(&clinerules, block).unwrap();
+        assert!(status.ends_with("updated"), "unexpected status: {status}");
+
+        let content = std::fs::read_to_string(&clinerules).unwrap();
+        assert!(content.contains("Always use tabs."));
+        assert!(content.contains("<!-- icm:start -->"));
+
+        let second = inject_icm_block(&clinerules, block).unwrap();
+        assert!(
+            second.ends_with("already configured"),
+            "unexpected status: {second}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&clinerules)
+                .unwrap()
+                .matches("<!-- icm:start -->")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn install_skill_kilocode_rule_does_not_clobber_existing() {
+        let tmp = TempDir::new().unwrap();
+        let rules_dir = tmp.path().join(".kilocode/rules");
+
+        install_skill(&rules_dir, "icm.md", "initial rule\n", "Kilo Code rule").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(rules_dir.join("icm.md")).unwrap(),
+            "initial rule\n"
+        );
+
+        install_skill(&rules_dir, "icm.md", "replacement\n", "Kilo Code rule").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(rules_dir.join("icm.md")).unwrap(),
+            "initial rule\n"
         );
     }
 }

@@ -526,6 +526,26 @@ pub(crate) fn build_locations(d: &DirContext) -> Vec<LocationSpec> {
         });
     }
 
+    // --- Hermes Agent (~/.hermes: plugin + AGENTS.md) — issue #552 ---
+    specs.push(LocationSpec {
+        label: "Hermes plugin (__init__.py)",
+        path: d.home.join(".hermes/plugins/icm/__init__.py"),
+        kind: K::OwnedFile,
+        purge_data_only: false,
+    });
+    specs.push(LocationSpec {
+        label: "Hermes plugin (plugin.yaml)",
+        path: d.home.join(".hermes/plugins/icm/plugin.yaml"),
+        kind: K::OwnedFile,
+        purge_data_only: false,
+    });
+    specs.push(LocationSpec {
+        label: "Hermes AGENTS.md",
+        path: d.home.join(".hermes/AGENTS.md"),
+        kind: K::MarkdownBlock,
+        purge_data_only: false,
+    });
+
     // --- Amazon Q ---
     specs.push(LocationSpec {
         label: "Amazon Q MCP",
@@ -670,6 +690,9 @@ mod tests {
             "Mistral Vibe /icm-recall",
             "Mistral Vibe /icm-remember",
             "Mistral Vibe /icm-remember-session",
+            "Hermes plugin (__init__.py)",
+            "Hermes plugin (plugin.yaml)",
+            "Hermes AGENTS.md",
             "Amazon Q MCP",
             "Continue.dev",
             "CLAUDE.md (cwd)",

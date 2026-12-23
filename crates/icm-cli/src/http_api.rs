@@ -439,6 +439,9 @@ fn limit_headers(
 /// The certificate of `[http.tls]`, for rustls on ring.
 async fn load_tls(tls: &crate::tls::TlsFiles) -> Result<axum_server::tls_rustls::RustlsConfig> {
     // Another part of the process may have installed a provider already.
+    // `ring` is kept as the crypto provider for `[http.tls]` (see Cargo.toml);
+    // rustls 0.23.49 deprecated `ring::default_provider` in favor of aws-lc-rs.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert, &tls.key)
         .await

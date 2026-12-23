@@ -24,7 +24,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 # default-features off so each member selects its own ort backend
 # (ort-download-binaries for the static default build, ort-load-dynamic for the
 # homebrew-core-buildable variant — issue #345). hf-hub is re-added per-feature.
-fastembed = { version = "7", default-features = false }
+fastembed = { version = "=7.1.1", default-features = false }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -42,7 +42,7 @@ ulid = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Project detection (git remote / worktree resolution)
-gix = { version = "0.88", default-features = false, features = ["revision", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -57,13 +57,12 @@ walkdir = "2"
 
 # HTTP (cloud sync)
 ureq = { version = "2", features = ["json"] }
-rpassword = "5"
 sha2 = "0.11"
 flate2 = "1"
 tar = "0.4.45"
 # Windows onnxruntime runtime (issue #345) ships as a .zip, unlike the unix
 # .tgz; `deflate` is the only compression the Microsoft asset uses.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Platform
 libc = "0.2"

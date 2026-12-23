@@ -38,27 +38,57 @@ impl OpenSearchStore {
             self.base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let mut req = self.agent.request(method, &url);
-        if let Some(a) = &self.auth {
-            req = req.set("Authorization", a);
-        }
         let resp = match body {
-            Some(b) => req.send_json(b),
-            None => req.call(),
+            Some(b) => {
+                let mut req = match method {
+                    "POST" => self.agent.post(&url),
+                    "PUT" => self.agent.put(&url),
+                    "PATCH" => self.agent.patch(&url),
+                    other => {
+                        return Err(IcmError::Database(format!(
+                            "opensearch unsupported method with body: {other}"
+                        )));
+                    }
+                };
+                if let Some(a) = &self.auth {
+                    req = req.header("Authorization", a);
+                }
+                req.send_json(b)
+            }
+            None => {
+                let mut req = match method {
+                    "GET" => self.agent.get(&url),
+                    "DELETE" => self.agent.delete(&url),
+                    "HEAD" => self.agent.head(&url),
+                    other => {
+                        return Err(IcmError::Database(format!(
+                            "opensearch unsupported method: {other}"
+                        )));
+                    }
+                };
+                if let Some(a) = &self.auth {
+                    req = req.header("Authorization", a);
+                }
+                req.call()
+            }
         };
         match resp {
-            Ok(r) => {
+            Ok(mut r) => {
+                let code = r.status().as_u16();
+                if code == 404 && allow_404 {
+                    return Ok(None);
+                }
+                if code >= 400 {
+                    let txt = r.body_mut().read_to_string().unwrap_or_default();
+                    return Err(IcmError::Database(format!(
+                        "opensearch {method} {path} -> {code}: {txt}"
+                    )));
+                }
                 let v = r
-                    .into_json::<Value>()
+                    .body_mut()
+                    .read_json::<Value>()
                     .map_err(|e| IcmError::Database(format!("opensearch decode: {e}")))?;
                 Ok(Some(v))
-            }
-            Err(ureq::Error::Status(404, _)) if allow_404 => Ok(None),
-            Err(ureq::Error::Status(code, r)) => {
-                let txt = r.into_string().unwrap_or_default();
-                Err(IcmError::Database(format!(
-                    "opensearch {method} {path} -> {code}: {txt}"
-                )))
             }
             Err(e) => Err(IcmError::Database(format!(
                 "opensearch {method} {path}: {e}"
@@ -109,9 +139,11 @@ impl OpenSearchStore {
         let Ok(url) = Self::conn_url() else {
             return Ok(None);
         };
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(10))
-            .build();
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
         let store = OpenSearchStore {
             agent,
             base: url,
@@ -134,9 +166,11 @@ impl OpenSearchStore {
 
     pub(crate) fn connect(requested_dims: usize, readonly: bool) -> IcmResult<Self> {
         let url = Self::conn_url()?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .build();
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
         let store = OpenSearchStore {
             agent,
             base: url,
@@ -166,13 +200,17 @@ impl OpenSearchStore {
 
     pub(crate) fn index_exists(&self, idx: &str) -> IcmResult<bool> {
         let url = format!("{}/{}", self.base.trim_end_matches('/'), idx);
-        let mut req = self.agent.request("HEAD", &url);
+        let mut req = self.agent.head(&url);
         if let Some(a) = &self.auth {
-            req = req.set("Authorization", a);
+            req = req.header("Authorization", a);
         }
         match req.call() {
+            Ok(r) if r.status().as_u16() == 404 => Ok(false),
+            Ok(r) if r.status().as_u16() >= 400 => Err(IcmError::Database(format!(
+                "opensearch HEAD {idx} -> {}",
+                r.status().as_u16()
+            ))),
             Ok(_) => Ok(true),
-            Err(ureq::Error::Status(404, _)) => Ok(false),
             Err(e) => Err(IcmError::Database(format!("opensearch HEAD {idx}: {e}"))),
         }
     }

@@ -56,7 +56,7 @@ cachedir = "0.3"
 walkdir = "3"
 
 # HTTP (cloud sync)
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
 sha2 = "0.11"
 flate2 = "1"
 tar = "0.4.45"

@@ -142,16 +142,20 @@ impl Reranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        let mut request = ureq::post(&self.endpoint).timeout(self.timeout);
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .build()
+            .new_agent();
+        let mut request = agent.post(&self.endpoint);
         if let Some(key) = &self.api_key {
-            request = request.set("authorization", &format!("Bearer {key}"));
+            request = request.header("authorization", &format!("Bearer {key}"));
         }
         let response = request.send_json(build_request(self.model.as_deref(), query, documents));
         // Never echo the response body or key: the body may quote private memory text.
         let name = self.name;
         let body: Value = match response {
-            Ok(resp) => resp.into_json()?,
-            Err(ureq::Error::Status(code, _)) => bail!("{name} reranking failed (HTTP {code})"),
+            Ok(mut resp) => resp.body_mut().read_json()?,
+            Err(ureq::Error::StatusCode(code)) => bail!("{name} reranking failed (HTTP {code})"),
             Err(_) => bail!("{name} reranking request failed or timed out"),
         };
         scores(&body, documents.len())

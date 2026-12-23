@@ -2439,33 +2439,18 @@ fn tool_update(store: &Store, embedder: Option<&dyn Embedder>, args: &Value) -> 
 fn tool_health(store: &Store, args: &Value) -> ToolResult {
     let specific_topic = get_str(args, "topic");
 
-    let topics = if let Some(t) = specific_topic {
-        vec![(t.to_string(), 0usize)]
-    } else {
-        match store.list_topics() {
-            Ok(t) => t,
-            Err(e) => return ToolResult::error(format!("failed to list topics: {e}")),
-        }
-    };
-
-    if topics.is_empty() {
-        return ToolResult::text("No topics yet.".into());
-    }
-
     let mut output = String::from("Memory Health Report:\n\n");
     let mut total_stale = 0usize;
     let mut topics_needing_consolidation = 0usize;
 
-    for (topic, _) in &topics {
+    let topic_count = if let Some(topic) = specific_topic {
         match store.topic_health(topic) {
             Ok(health) => {
                 let status = health.status();
-
                 output.push_str(&format!(
                     "  {topic}: {status}\n    entries: {}  avg_weight: {:.2}  stale: {}  avg_access: {:.1}\n",
                     health.entry_count, health.avg_weight, health.stale_count, health.avg_access_count
                 ));
-
                 if health.needs_consolidation {
                     topics_needing_consolidation += 1;
                 }
@@ -2475,13 +2460,36 @@ fn tool_health(store: &Store, args: &Value) -> ToolResult {
                 output.push_str(&format!("  {topic}: (error reading)\n"));
             }
         }
-    }
+        1usize
+    } else {
+        let healths = match store.all_topic_health() {
+            Ok(h) => h,
+            Err(e) => return ToolResult::error(format!("failed to list topics: {e}")),
+        };
+        if healths.is_empty() {
+            return ToolResult::text("No topics yet.".into());
+        }
+        let count = healths.len();
+        for health in healths {
+            let status = health.status();
+            output.push_str(&format!(
+                "  {}: {status}\n    entries: {}  avg_weight: {:.2}  stale: {}  avg_access: {:.1}\n",
+                health.topic,
+                health.entry_count,
+                health.avg_weight,
+                health.stale_count,
+                health.avg_access_count
+            ));
+            if health.needs_consolidation {
+                topics_needing_consolidation += 1;
+            }
+            total_stale += health.stale_count;
+        }
+        count
+    };
 
     output.push_str(&format!(
-        "\nSummary: {} topics, {} need consolidation, {} stale entries total\n",
-        topics.len(),
-        topics_needing_consolidation,
-        total_stale
+        "\nSummary: {topic_count} topics, {topics_needing_consolidation} need consolidation, {total_stale} stale entries total\n"
     ));
 
     ToolResult::text(output)

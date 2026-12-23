@@ -61,53 +61,67 @@ pub fn render_with_raw(
 }
 
 fn render_toon(results: &[(Memory, Option<f32>)]) -> String {
+    use std::fmt::Write as _;
+
     let has_score = results.iter().any(|(_, s)| s.is_some());
-    let cols: &[&str] = if has_score {
-        &["score", "id", "topic", "importance", "weight", "summary"]
+    let header_cols = if has_score {
+        "score,id,topic,importance,weight,summary"
     } else {
-        &["id", "topic", "importance", "weight", "summary"]
+        "id,topic,importance,weight,summary"
     };
 
-    let mut out = String::new();
-    out.push_str(&format!(
-        "memories[{}]{{{}}}:\n",
-        results.len(),
-        cols.join(",")
-    ));
-    for (m, score) in results {
-        let weight = format!("{:.3}", m.weight);
-        let importance = m.importance.to_string();
-        let mut row: Vec<String> = Vec::with_capacity(cols.len());
-        if has_score {
-            row.push(
-                score
-                    .map(|s| format!("{s:.3}"))
-                    .unwrap_or_else(|| "-".into()),
-            );
-        }
-        row.push(m.id.clone());
-        row.push(m.topic.clone());
-        row.push(importance);
-        row.push(weight);
-        row.push(m.summary.clone());
+    // Rough single-buffer capacity estimate to avoid repeated reallocations.
+    let est = 32
+        + header_cols.len()
+        + results
+            .iter()
+            .map(|(m, _)| m.id.len() + m.topic.len() + m.summary.len() + 32)
+            .sum::<usize>();
+    let mut out = String::with_capacity(est);
+    let _ = writeln!(&mut out, "memories[{}]{{{header_cols}}}:", results.len());
 
-        let escaped: Vec<String> = row.iter().map(|f| toon_escape(f)).collect();
+    for (m, score) in results {
         out.push_str("  ");
-        out.push_str(&escaped.join(","));
+        if has_score {
+            match score {
+                Some(s) => {
+                    let _ = write!(&mut out, "{s:.3}");
+                }
+                None => out.push('-'),
+            }
+            out.push(',');
+        }
+        write_toon_field(&mut out, &m.id);
+        out.push(',');
+        write_toon_field(&mut out, &m.topic);
+        out.push(',');
+        let _ = write!(&mut out, "{}", m.importance);
+        out.push(',');
+        let _ = write!(&mut out, "{:.3}", m.weight);
+        out.push(',');
+        write_toon_field(&mut out, &m.summary);
         out.push('\n');
     }
     out
 }
 
-fn toon_escape(field: &str) -> String {
+fn write_toon_field(out: &mut String, field: &str) {
     // Audit finding: a bare '\r' (no accompanying '\n') passed through
     // unquoted, letting a field visually overwrite its own row in a
     // terminal and confusing line-oriented consumers.
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        let inner = field.replace('"', "\"\"");
-        format!("\"{inner}\"")
+    if field.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        let mut first = true;
+        for chunk in field.split('"') {
+            if !first {
+                out.push_str("\"\"");
+            }
+            out.push_str(chunk);
+            first = false;
+        }
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }
 
@@ -389,6 +403,27 @@ mod tests {
         }
         assert!(s.contains("fake-id"));
         assert!(!s.contains("raw:        raw\n"));
+    }
+
+    #[test]
+    fn toon_escapes_quotes_and_preserves_mixed_none_scores() {
+        let mut data = fixture();
+        data[0].0.summary = "say \"hi\"".into();
+        data[1].1 = None;
+        let s = render_toon(&data);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(
+            lines[0],
+            "memories[2]{score,id,topic,importance,weight,summary}:"
+        );
+        assert_eq!(
+            lines[1],
+            "  0.910,01HZZ0,topic-a,high,0.850,\"say \"\"hi\"\"\""
+        );
+        assert_eq!(
+            lines[2],
+            "  -,01HZZ1,topic-b,medium,0.720,\"second, with a comma\""
+        );
     }
 
     /// Audit regression: `toon_escape` quoted `\n` but not a bare `\r`,

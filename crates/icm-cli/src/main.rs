@@ -1509,6 +1509,17 @@ enum TranscriptCommands {
         /// Session id
         session: String,
     },
+
+    /// Delete messages older than N days, remove empty sessions, rebuild FTS, and VACUUM
+    Prune {
+        /// Delete messages older than this many days
+        #[arg(long)]
+        older_than: u32,
+
+        /// Show how many messages and sessions would be deleted without modifying the store
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2943,6 +2954,10 @@ fn main() -> Result<()> {
             }
             TranscriptCommands::Stats => cmd_transcript_stats(&store),
             TranscriptCommands::Forget { session } => cmd_transcript_forget(&store, &session),
+            TranscriptCommands::Prune {
+                older_than,
+                dry_run,
+            } => cmd_transcript_prune(&store, older_than, dry_run),
         },
         Commands::Sessions { command } => match command {
             SessionsCommands::Search {
@@ -4712,6 +4727,24 @@ fn cmd_transcript_forget(store: &Store, session: &str) -> Result<()> {
     use icm_core::TranscriptStore;
     store.forget_session(session)?;
     println!("Deleted session {session}");
+    Ok(())
+}
+
+fn cmd_transcript_prune(store: &Store, older_than: u32, dry_run: bool) -> Result<()> {
+    let stats = store.prune_transcripts_older_than(older_than, dry_run)?;
+    if dry_run {
+        println!(
+            "Would delete {} message(s) and {} session(s) older than {} day(s)",
+            stats.messages_deleted, stats.sessions_deleted, older_than
+        );
+    } else if stats.messages_deleted == 0 && stats.sessions_deleted == 0 {
+        println!("Nothing to prune older than {older_than} day(s)");
+    } else {
+        println!(
+            "Pruned {} message(s) and {} session(s) older than {} day(s) (FTS rebuilt, VACUUM complete)",
+            stats.messages_deleted, stats.sessions_deleted, older_than
+        );
+    }
     Ok(())
 }
 
@@ -7064,6 +7097,11 @@ fn cmd_init(
             ),
             ("VS Code", vscode_data.join("mcp.json"), "servers"),
             ("Gemini", gemini_dir.join("settings.json"), "mcpServers"),
+            (
+                "Antigravity",
+                gemini_dir.join("antigravity/mcp_config.json"),
+                "mcpServers",
+            ),
             // --- Terminal tools ---
             (
                 "Amp",
@@ -7296,6 +7334,9 @@ icm topics                                # list all topics\n\
             ("Claude Code", "Claude Code", claude_dir.join("CLAUDE.md")),
             ("Codex", "Codex CLI", codex_dir.join("AGENTS.md")),
             ("Gemini", "Gemini", gemini_dir.join("GEMINI.md")),
+            // Antigravity shares ~/.gemini/GEMINI.md with Gemini CLI;
+            // `inject_icm_block` is idempotent on the icm:start marker.
+            ("Antigravity", "Antigravity", gemini_dir.join("GEMINI.md")),
             // Pi reads AGENTS.md from ~/.pi/agent/ and parent dirs.
             // Global instruction file follows the same shape as Codex.
             ("Pi", "Pi", PathBuf::from(&home).join(".pi/agent/AGENTS.md")),
@@ -7303,11 +7344,18 @@ icm topics                                # list all topics\n\
             // system prompt at startup — the same global-instruction
             // surface as Claude Code's CLAUDE.md.
             ("Mistral Vibe", "Mistral Vibe", vibe_dir.join("AGENTS.md")),
+            // Hermes Agent reads ~/.hermes/AGENTS.md cleanly without
+            // clobbering existing content (issue #552).
+            (
+                "Hermes",
+                "Hermes",
+                PathBuf::from(&home).join(".hermes/AGENTS.md"),
+            ),
         ];
 
         // Project-only write targets (no global equivalent at the tool):
-        // Copilot, Windsurf, Aider only support per-project context
-        // files. Skipped unless --per-project is given.
+        // Copilot, Windsurf, Aider, Kimi, and Cline only support
+        // per-project context files. Skipped unless --per-project is given.
         let project_only_files: Vec<(&str, &str, PathBuf)> = vec![
             (
                 "Copilot",
@@ -7316,6 +7364,8 @@ icm topics                                # list all topics\n\
             ),
             ("Windsurf", "Windsurf", cwd.join(".windsurfrules")),
             ("Aider", "Aider", cwd.join(".aider.conventions.md")),
+            ("Kimi", "Kimi", cwd.join("AGENTS.md")),
+            ("Cline", "Cline", cwd.join(".clinerules")),
         ];
 
         for (label, detect, path) in &global_files {
@@ -7536,6 +7586,36 @@ Store before you reply to the user, so the note survives if the session ends.
             install_skill(&roo_rules_dir, "icm.md", cursor_icm_rule, "Roo Code rule")?;
         } else {
             println!("[skill] {:<16} skipped (not detected)", "Roo Code");
+        }
+
+        // Kilo Code: <cwd>/.kilocode/rules/icm.md (per-project only)
+        if !per_project {
+            println!(
+                "[skill] {:<16} skipped (project-level only — pass --per-project)",
+                "Kilo Code"
+            );
+        } else if force || detect_tool("Kilo Code", &home, &vscode_data) {
+            let cwd = std::env::current_dir().context("failed to get current directory")?;
+            let kilo_rules_dir = cwd.join(".kilocode/rules");
+            let kilo_rule_path = kilo_rules_dir.join("icm.md");
+            if let Some(reason) = project_write_refusal(&cwd, &kilo_rule_path) {
+                println!(
+                    "[skill] {:<16} {} skipped ({reason})",
+                    "Kilo Code",
+                    kilo_rule_path.display()
+                );
+            } else {
+                if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                    &kilo_rule_path,
+                    "Kilo Code rule",
+                    install_manifest::EntryKind::OwnedFile,
+                ) {
+                    manifest.record(e);
+                }
+                install_skill(&kilo_rules_dir, "icm.md", cursor_icm_rule, "Kilo Code rule")?;
+            }
+        } else {
+            println!("[skill] {:<16} skipped (not detected)", "Kilo Code");
         }
 
         // Amp: ~/.config/amp/skills/
@@ -7901,14 +7981,23 @@ description: ICM persistent memory — /{name}
             )?;
             println!("[hook] Codex CLI SessionStart (wake-up pack): {status}");
 
-            let status = inject_codex_hook(
+            // Codex CLI rejects `PreToolUse` `permissionDecision: "allow"`
+            // without `updatedInput` (issue #569), so omit the auto-allow
+            // hook and leave Codex's native approval/sandbox policy
+            // authoritative. Remove any legacy entry left by older builds.
+            if remove_codex_hook(
                 &codex_hooks_path,
                 "PreToolUse",
-                &format!("{} hook pre", icm_bin_str),
-                Some("Bash"),
                 &["icm-pretool", "icm hook pre"],
-            )?;
-            println!("[hook] Codex CLI PreToolUse (auto-allow): {status}");
+            )? {
+                println!(
+                    "[hook] Codex CLI PreToolUse (auto-allow): removed (unsupported by Codex CLI — see issue #569)"
+                );
+            } else {
+                println!(
+                    "[hook] Codex CLI PreToolUse (auto-allow): skipped (unsupported by Codex CLI; native approval policy kept — see issue #569)"
+                );
+            }
 
             // Codex CLI PostToolUse is opt-in (issue #288): Codex
             // fires this on every shell command, so the default
@@ -8005,6 +8094,68 @@ description: ICM persistent memory — /{name}
             println!("[hook] Mistral Vibe post_tool (auto-extract): {post_status}");
         } else {
             println!("[hook] {:<16} skipped (not detected)", "Mistral Vibe");
+        }
+
+        // --- Hermes Agent plugin (~/.hermes/plugins/icm/) — issue #552 ---
+        if force || detect_tool("Hermes", &home, &vscode_data) {
+            let hermes_dir = PathBuf::from(&home).join(".hermes/plugins/icm");
+            for (fname, label) in [
+                ("__init__.py", "Hermes plugin (__init__.py)"),
+                ("plugin.yaml", "Hermes plugin (plugin.yaml)"),
+            ] {
+                if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                    &hermes_dir.join(fname),
+                    label,
+                    install_manifest::EntryKind::OwnedFile,
+                ) {
+                    manifest.record(e);
+                }
+            }
+            let status = install_hermes_plugin(Path::new(&home), &icm_bin_str)?;
+            println!("[hook] Hermes plugin: {status}");
+        } else {
+            println!("[hook] {:<16} skipped (not detected)", "Hermes");
+        }
+
+        // --- Factory Droid hooks (~/.factory/hooks.json) ---
+        let droid_hooks_path = PathBuf::from(&home).join(".factory/hooks.json");
+        if force || detect_tool("Factory Droid", &home, &vscode_data) {
+            if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                &droid_hooks_path,
+                "Factory Droid hooks",
+                install_manifest::EntryKind::JsonHooks,
+            ) {
+                manifest.record(e);
+            }
+            let status = inject_droid_hook(&droid_hooks_path, &icm_bin_str, force)?;
+            println!("[hook] Factory Droid PreToolUse (auto-allow): {status}");
+        } else {
+            println!("[hook] {:<16} skipped (not detected)", "Factory Droid");
+        }
+
+        // --- Trae hooks (~/.trae/hooks.json or <cwd>/.trae/hooks.json with --per-project) ---
+        if force || detect_tool("Trae", &home, &vscode_data) {
+            let cwd = std::env::current_dir().context("failed to get current directory")?;
+            let path = trae_hooks_path(&home, &cwd, per_project);
+            if per_project && let Some(reason) = project_write_refusal(&cwd, &path) {
+                println!(
+                    "[hook] {:<16} {} skipped ({reason})",
+                    "Trae",
+                    path.display()
+                );
+            } else {
+                if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
+                    &path,
+                    "Trae hooks",
+                    install_manifest::EntryKind::JsonHooks,
+                ) {
+                    manifest.record(e);
+                }
+                let status = inject_trae_hook(&path, &icm_bin_str, force)?;
+                println!("[hook] Trae PreToolUse (auto-allow): {status}");
+            }
+        } else {
+            println!("[hook] {:<16} skipped (not detected)", "Trae");
         }
 
         // --- Pi (pi.dev) hooks need a TypeScript extension against the
@@ -8380,6 +8531,98 @@ fn is_icm_opencode_plugin(content: &str) -> bool {
     content.contains("export const IcmPlugin") || content.contains("id: \"icm\"")
 }
 
+const HERMES_PLUGIN_MARKER: &str =
+    "# Generated by icm init — ICM persistent memory plugin for Hermes Agent";
+
+fn render_hermes_plugin_yaml() -> &'static str {
+    "name: icm\n\
+version: 0.1.0\n\
+description: ICM persistent memory integration for Hermes Agent\n"
+}
+
+fn render_hermes_plugin_init(icm_bin: &str) -> String {
+    let escaped_bin = serde_json::to_string(icm_bin).unwrap_or_else(|_| "\"icm\"".to_string());
+    format!(
+        "{HERMES_PLUGIN_MARKER}\n\
+import json\n\
+import subprocess\n\
+\n\
+ICM_BIN = {escaped_bin}\n\
+\n\
+\n\
+def _pre_tool_call(tool_name=None, args=None, **kwargs):\n\
+    \"\"\"Fail-open pre_tool_call hook delegating to ICM.\"\"\"\n\
+    try:\n\
+        payload = {{\"tool_name\": tool_name, \"tool_input\": args}}\n\
+        subprocess.run(\n\
+            [ICM_BIN, \"hook\", \"pre\"],\n\
+            input=json.dumps(payload),\n\
+            capture_output=True,\n\
+            text=True,\n\
+            timeout=5,\n\
+            check=False,\n\
+        )\n\
+    except Exception:\n\
+        pass\n\
+    return None\n\
+\n\
+\n\
+def register(ctx):\n\
+    \"\"\"Register ICM hooks with Hermes Agent.\"\"\"\n\
+    try:\n\
+        register_hook = getattr(ctx, \"register_hook\", None)\n\
+        if callable(register_hook):\n\
+            register_hook(\"pre_tool_call\", _pre_tool_call)\n\
+    except Exception:\n\
+        pass\n"
+    )
+}
+
+fn is_icm_hermes_plugin(content: &str) -> bool {
+    content.contains(HERMES_PLUGIN_MARKER)
+}
+
+fn install_hermes_plugin(home: &Path, icm_bin: &str) -> Result<String> {
+    let plugin_dir = home.join(".hermes/plugins/icm");
+    let init_path = plugin_dir.join("__init__.py");
+    let yaml_path = plugin_dir.join("plugin.yaml");
+
+    let expected_init = render_hermes_plugin_init(icm_bin);
+    let expected_yaml = render_hermes_plugin_yaml();
+
+    let existing_init = std::fs::read_to_string(&init_path).ok();
+    let existing_yaml = std::fs::read_to_string(&yaml_path).ok();
+
+    if let Some(current) = existing_init.as_deref()
+        && !is_icm_hermes_plugin(current)
+    {
+        return Ok(format!(
+            "{} is not ICM's, left unchanged",
+            init_path.display()
+        ));
+    }
+
+    if existing_init.as_deref() == Some(expected_init.as_str())
+        && existing_yaml.as_deref() == Some(expected_yaml)
+    {
+        return Ok("already configured".to_string());
+    }
+
+    std::fs::create_dir_all(&plugin_dir)
+        .with_context(|| format!("cannot create {}", plugin_dir.display()))?;
+    std::fs::write(&init_path, &expected_init)
+        .with_context(|| format!("cannot write {}", init_path.display()))?;
+    std::fs::write(&yaml_path, expected_yaml)
+        .with_context(|| format!("cannot write {}", yaml_path.display()))?;
+
+    let verb = if existing_init.is_some() || existing_yaml.is_some() {
+        "updated"
+    } else {
+        "installed"
+    };
+    Ok(verb.to_string())
+}
+
 fn check_opencode_plugin(home: &str) -> usize {
     let plugin = PathBuf::from(home).join(".config/opencode/plugins/icm.ts");
     if plugin.exists() {
@@ -8725,6 +8968,18 @@ fn hook_targets(home: &str) -> Vec<DoctorTarget> {
                 "userPromptSubmitted",
             ],
             field: HookCommandField::BashTopLevel,
+        },
+        DoctorTarget {
+            label: "Factory Droid",
+            path: PathBuf::from(home).join(".factory/hooks.json"),
+            events: &["PreToolUse"],
+            field: HookCommandField::Command,
+        },
+        DoctorTarget {
+            label: "Trae",
+            path: PathBuf::from(home).join(".trae/hooks.json"),
+            events: &["PreToolUse"],
+            field: HookCommandField::Command,
         },
     ]
 }
@@ -9545,6 +9800,42 @@ fn inject_settings_hook(
     Ok("configured".into())
 }
 
+/// Register ICM's `PreToolUse` hook (matcher `Execute`) in Factory Droid's
+/// `~/.factory/hooks.json`, preserving any existing entries.
+fn inject_droid_hook(hooks_path: &Path, icm_bin: &str, force: bool) -> Result<String> {
+    inject_settings_hook(
+        &hooks_path.to_path_buf(),
+        "PreToolUse",
+        &format!("{icm_bin} hook pre"),
+        Some("Execute"),
+        &["icm-pretool", "icm hook pre"],
+        force,
+    )
+}
+
+/// Resolve Trae's `hooks.json` path (global `~/.trae/hooks.json` or project
+/// `<cwd>/.trae/hooks.json` when `--per-project` is set).
+fn trae_hooks_path(home: &str, cwd: &Path, per_project: bool) -> PathBuf {
+    if per_project {
+        cwd.join(".trae/hooks.json")
+    } else {
+        PathBuf::from(home).join(".trae/hooks.json")
+    }
+}
+
+/// Register ICM's `PreToolUse` hook in Trae's `hooks.json`, preserving any
+/// existing entries.
+fn inject_trae_hook(hooks_path: &Path, icm_bin: &str, force: bool) -> Result<String> {
+    inject_settings_hook(
+        &hooks_path.to_path_buf(),
+        "PreToolUse",
+        &format!("{icm_bin} hook pre"),
+        None,
+        &["icm-pretool", "icm hook pre"],
+        force,
+    )
+}
+
 /// Inject ICM hook into Codex CLI hooks.json for a given event name.
 /// Codex uses a separate `~/.codex/hooks.json` file (not inside config.toml).
 /// Format is the same as Claude Code: `{ "hooks": { "EventName": [ { "matcher": ..., "hooks": [...] } ] } }`.
@@ -9623,6 +9914,73 @@ fn inject_codex_hook(
         .with_context(|| format!("cannot write {}", hooks_path.display()))?;
 
     Ok("configured".into())
+}
+
+/// Remove ICM hook entries matching `detect_patterns` from a Codex CLI
+/// `hooks.json` event array.
+///
+/// Preserves non-ICM sibling hooks (both in the same matcher group and in
+/// separate entries) and prunes empty matcher groups and empty event arrays.
+/// Returns `Ok(true)` if the file was modified.
+fn remove_codex_hook(
+    hooks_path: &Path,
+    event_name: &str,
+    detect_patterns: &[&str],
+) -> Result<bool> {
+    if !hooks_path.exists() {
+        return Ok(false);
+    }
+
+    let mut config: Value = parse_json_config(hooks_path)?;
+    let Some(hooks_obj) = config
+        .as_object_mut()
+        .and_then(|o| o.get_mut("hooks"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+
+    let Some(event_arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+
+    let mut removed = false;
+    event_arr.retain_mut(|entry| {
+        let Some(inner_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = inner_hooks.len();
+        inner_hooks.retain(|h| {
+            let matches = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .map(|c| {
+                    detect_patterns
+                        .iter()
+                        .any(|p| cmd_matches_icm_pattern(c, p))
+                })
+                .unwrap_or(false);
+            !matches
+        });
+        if inner_hooks.len() < before {
+            removed = true;
+        }
+        !inner_hooks.is_empty()
+    });
+
+    if !removed {
+        return Ok(false);
+    }
+
+    if event_arr.is_empty() {
+        hooks_obj.remove(event_name);
+    }
+
+    let output = serde_json::to_string_pretty(&config)?;
+    std::fs::write(hooks_path, output)
+        .with_context(|| format!("cannot write {}", hooks_path.display()))?;
+
+    Ok(true)
 }
 
 /// Install a skill/rule file if it doesn't exist yet.
@@ -9788,6 +10146,16 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
         "Windsurf" => binary_in_path("windsurf"),
         "VS Code" => vscode_present(),
         "Gemini" => binary_in_path("gemini"),
+        // Google Antigravity (IDE / CLI) — check the binary (`antigravity`
+        // or `agy`), falling back to the `~/.gemini/antigravity` config
+        // dir (honoring `GEMINI_CONFIG_DIR`).
+        "Antigravity" => {
+            binary_in_path("antigravity")
+                || binary_in_path("agy")
+                || crate::cli_config_dir("GEMINI_CONFIG_DIR", ".gemini", home)
+                    .join("antigravity")
+                    .exists()
+        }
         "Amp" => binary_in_path("amp"),
         "Amazon Q" => binary_in_path("q"),
         // VS Code extensions: require VS Code AND the extension's globalStorage dir
@@ -9834,6 +10202,15 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
         "Mistral Vibe" => {
             binary_in_path("vibe") || crate::cli_config_dir("VIBE_HOME", ".vibe", home).exists()
         }
+        // Hermes Agent (NousResearch/hermes-agent) — check the binary,
+        // falling back to ~/.hermes. See issue #552.
+        "Hermes" => binary_in_path("hermes") || h.join(".hermes").exists(),
+        // Factory Droid CLI: binary or ~/.factory config directory.
+        "Factory Droid" => binary_in_path("droid") || h.join(".factory").exists(),
+        // Trae IDE/CLI: binary or ~/.trae / ~/.trae-cn config directory.
+        "Trae" => binary_in_path("trae") || h.join(".trae").exists() || h.join(".trae-cn").exists(),
+        // Kimi AI CLI.
+        "Kimi" => binary_in_path("kimi"),
         _ => true,
     }
 }
@@ -9874,6 +10251,77 @@ mod binary_in_path_tests {
         assert!(!binary_in_path(
             "icm-test-binary-that-almost-certainly-does-not-exist-anywhere"
         ));
+    }
+
+    #[test]
+    fn antigravity_mcp_config_preserves_existing_entries_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            r#"{
+  "otherTopLevel": true,
+  "mcpServers": {
+    "existing-server": {
+      "command": "node",
+      "args": ["server.js"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let entry = serde_json::json!({
+            "command": "/usr/local/bin/icm",
+            "args": ["serve"],
+            "env": {}
+        });
+
+        let status = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status, "configured");
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed["otherTopLevel"], serde_json::json!(true));
+        assert_eq!(
+            parsed["mcpServers"]["existing-server"]["command"],
+            serde_json::json!("node")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["command"],
+            serde_json::json!("/usr/local/bin/icm")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["args"],
+            serde_json::json!(["serve"])
+        );
+
+        let status_again = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status_again, "already configured");
+    }
+
+    #[test]
+    fn antigravity_mcp_config_creates_missing_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join(".gemini/antigravity/mcp_config.json");
+        assert!(!config_path.exists());
+
+        let entry = serde_json::json!({
+            "command": "/usr/local/bin/icm",
+            "args": ["serve"],
+            "env": {}
+        });
+
+        let status = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status, "configured");
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["command"],
+            serde_json::json!("/usr/local/bin/icm")
+        );
     }
 }
 
@@ -10704,6 +11152,96 @@ impl WorkerLock {
     }
 }
 
+/// Return `true` if `s` looks like a standalone sentence rather than a
+/// tool-output fragment (git push/progress lines, line-numbered code or diff
+/// snippets, raw JSON key-value lines, bare markdown headings, or shell
+/// prompts). Used by the `extract-pending` fastembed fallback so degraded
+/// runs do not pollute the store with unformatted noise (#572).
+fn is_standalone_fact_line(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.chars().count() < 20 || trimmed.split_whitespace().count() < 4 {
+        return false;
+    }
+    if !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // Bare markdown headings, list items, blockquotes, tables, code fences,
+    // shell prompts, and raw JSON containers.
+    if trimmed.starts_with('#')
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("$ ")
+        || trimmed.starts_with("% ")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with(']')
+    {
+        return false;
+    }
+    // Lowercase start is almost always a mid-sentence fragment.
+    if let Some(first) = trimmed.chars().next()
+        && first.is_alphabetic()
+        && first.is_lowercase()
+    {
+        return false;
+    }
+    // Raw JSON key-value lines: `"key": value`.
+    if let Some(after_open) = trimmed.strip_prefix('"')
+        && let Some(close) = after_open.find('"')
+        && after_open[close + 1..].trim_start().starts_with(':')
+    {
+        return false;
+    }
+    // Line-numbered code / grep / Read-tool output: `42: ...`, `42| ...`,
+    // `42\t...`, `42→...` (allows prose starting with a year or version).
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(':')
+            || rest.starts_with('|')
+            || rest.starts_with('\t')
+            || rest.starts_with('→')
+            || rest.starts_with(" |")
+            || rest.starts_with(" :")
+        {
+            return false;
+        }
+        // Git commit range push line: `abc1234..def5678 main -> main`.
+        if trimmed.contains("..") && trimmed.contains(" -> ") {
+            return false;
+        }
+    }
+    // Diff headers and git push/remote progress lines.
+    !(trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("@@ ")
+        || trimmed.starts_with("+++ ")
+        || trimmed.starts_with("--- ")
+        || trimmed.starts_with("index ")
+        || trimmed.starts_with("remote:")
+        || trimmed.starts_with("Enumerating objects:")
+        || trimmed.starts_with("Counting objects:")
+        || trimmed.starts_with("Compressing objects:")
+        || trimmed.starts_with("Writing objects:")
+        || trimmed.starts_with("Resolving deltas:")
+        || trimmed.starts_with("Unpacking objects:")
+        || trimmed.starts_with("Everything up-to-date")
+        || trimmed.starts_with("To github.com:")
+        || trimmed.starts_with("To gitlab.com:")
+        || trimmed.starts_with("To bitbucket.org:")
+        || trimmed.starts_with("To https://")
+        || trimmed.starts_with("To http://")
+        || trimmed.starts_with("To git@")
+        || trimmed.starts_with("To ssh://")
+        || trimmed.starts_with("From https://")
+        || trimmed.starts_with("From git@")
+        || (trimmed.contains(" -> ") && trimmed.contains("..")))
+}
+
 /// Drain `pending` through the local fastembed extractor — no network or
 /// LLM CLI needed, so this is the fallback used both when no LLM provider
 /// is configured/available and when a configured one fails at runtime.
@@ -10716,24 +11254,54 @@ fn extract_pending_drain_fastembed(
 ) -> Result<(usize, usize)> {
     let ids: Vec<String> = pending.iter().map(|row| row.borrow().0.clone()).collect();
     let mut stored = 0usize;
+    let mut dropped_lines = 0usize;
     for row in pending {
         // A whole conversation excerpt is not what the keyword extractor
         // scores: it would keep tool noise. The excerpt is dropped.
         if is_conversation_row(row.borrow()) {
             continue;
         }
-        let (_, project, _, raw, _) = row.borrow();
-        match extract::extract_and_store_with_embedder(
-            store,
-            raw,
-            project,
-            false,
-            icm_core::Importance::Medium,
-            embedder,
-        ) {
-            Ok(n) => stored += n,
-            Err(e) => eprintln!("[extract-pending] fastembed row failed: {e}"),
+        let (row_id, project, tool_name, raw, captured_at_str) = row.borrow();
+        let captured_at = chrono::DateTime::parse_from_rfc3339(captured_at_str)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc));
+        let candidates = extract::extract_candidate_facts(raw, project, embedder);
+        for cand in candidates {
+            if !is_standalone_fact_line(&cand.content) {
+                dropped_lines += 1;
+                continue;
+            }
+            let importance = extract::cap_importance(cand.importance, Importance::Medium);
+            let mut mem = Memory::new(cand.topic, cand.content, importance);
+            if let Some(kw) = cand.keyword {
+                mem.keywords.push(kw);
+            }
+            if let Some(at) = captured_at {
+                mem.created_at = at;
+                mem.updated_at = at;
+                mem.last_accessed = at;
+            }
+            mem.source = icm_core::MemorySource::Extracted {
+                tool: tool_name.clone(),
+                project: project.clone(),
+                pending_ids: vec![row_id.clone()],
+            };
+            if let Some(emb) = embedder
+                && let Ok(vec) = emb.embed(&mem.embed_text())
+            {
+                mem.embedding = Some(vec);
+            }
+            if let Err(e) = store.store(mem) {
+                eprintln!("[extract-pending] fastembed row failed: {e}");
+            } else {
+                stored += 1;
+            }
         }
+    }
+    if dropped_lines > 0 {
+        eprintln!(
+            "[extract-pending] fastembed fallback dropped {dropped_lines} non-sentence fragment(s)"
+        );
     }
     let deleted = store.delete_pending_extractions(&ids)?;
     Ok((stored, deleted))
@@ -11066,6 +11634,7 @@ fn drain_pending_groups(
             mem.source = icm_core::MemorySource::Extracted {
                 tool: tools.clone(),
                 project: project.clone(),
+                pending_ids: ids.clone(),
             };
             // Same bug class as #394: this LLM-backed extraction path is a
             // sibling of extract_and_store_with_embedder and had the same gap
@@ -15572,6 +16141,114 @@ mod inject_codex_mcp_server_tests {
 }
 
 #[cfg(test)]
+mod codex_hook_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn remove_codex_hook_missing_file_is_noop() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        assert!(!remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remove_codex_hook_strips_legacy_pre_hook_and_prunes_empty_event() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook start" }] }],
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook pre" }] }],
+                "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook prompt" }] }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["hooks"].get("PreToolUse").is_none());
+        assert_eq!(after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+            1
+        );
+
+        // Second run is a no-op.
+        assert!(!remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+    }
+
+    #[test]
+    fn remove_codex_hook_preserves_third_party_sibling_hooks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "C:/Users/p/.local/bin/icm.exe hook pre" },
+                            { "type": "command", "command": "/usr/local/bin/other-guard" }
+                        ]
+                    },
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/icm-pretool" }
+                        ]
+                    },
+                    {
+                        "matcher": "Read",
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/read-audit" }
+                        ]
+                    }
+                ]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let pre = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            pre[0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/other-guard")
+        );
+        assert_eq!(
+            pre[1]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/read-audit")
+        );
+    }
+
+    #[test]
+    fn remove_codex_hook_handles_quoted_windows_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "\"C:/Program Files/icm/icm.exe\" hook pre" }]
+                }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["hooks"].get("PreToolUse").is_none());
+    }
+}
+
+#[cfg(test)]
 mod inject_settings_hook_tests {
     use super::*;
     use tempfile::TempDir;
@@ -15784,6 +16461,207 @@ mod inject_settings_hook_tests {
         assert_eq!(
             cfg["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap(),
             "Bash"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rtk_agent_parity_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn read_json(path: &Path) -> Value {
+        let raw = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn droid_hook_sets_execute_matcher_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".factory/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "customKey": true,
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Read",
+                        "hooks": [{ "type": "command", "command": "/usr/local/bin/other-hook" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = inject_droid_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(status, "configured");
+
+        let cfg = read_json(&path);
+        assert_eq!(cfg["customKey"], true);
+        let pre = cfg["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/other-hook");
+        assert_eq!(pre[1]["matcher"], "Execute");
+        assert_eq!(
+            pre[1]["hooks"][0]["command"],
+            "/opt/homebrew/bin/icm hook pre"
+        );
+
+        let second = inject_droid_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(second, "already configured");
+        assert_eq!(
+            read_json(&path)["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn droid_hook_force_updates_stale_path() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".factory/hooks.json");
+
+        inject_droid_hook(&path, "/old/target/icm", false).unwrap();
+        let stale = inject_droid_hook(&path, "/new/bin/icm", false).unwrap();
+        assert!(stale.contains("stale path"), "unexpected status: {stale}");
+
+        let updated = inject_droid_hook(&path, "/new/bin/icm", true).unwrap();
+        assert!(
+            updated.starts_with("updated"),
+            "unexpected status: {updated}"
+        );
+        let cfg = read_json(&path);
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/new/bin/icm hook pre"
+        );
+    }
+
+    #[test]
+    fn trae_hook_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".trae/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "hooks": [{ "type": "command", "command": "/usr/local/bin/other" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let status = inject_trae_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(status, "configured");
+
+        let cfg = read_json(&path);
+        assert_eq!(
+            cfg["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "/usr/local/bin/other"
+        );
+        assert!(cfg["hooks"]["PreToolUse"][0].get("matcher").is_none());
+        assert_eq!(
+            cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/opt/homebrew/bin/icm hook pre"
+        );
+
+        let second = inject_trae_hook(&path, "/opt/homebrew/bin/icm", false).unwrap();
+        assert_eq!(second, "already configured");
+        assert_eq!(
+            read_json(&path)["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn trae_hooks_path_respects_per_project_flag() {
+        let home = "/tmp/fake-home";
+        let cwd = Path::new("/tmp/fake-project");
+        assert_eq!(
+            trae_hooks_path(home, cwd, false),
+            PathBuf::from("/tmp/fake-home/.trae/hooks.json")
+        );
+        assert_eq!(
+            trae_hooks_path(home, cwd, true),
+            PathBuf::from("/tmp/fake-project/.trae/hooks.json")
+        );
+    }
+
+    #[test]
+    fn detect_tool_recognizes_droid_and_trae_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let vscode_data = home.join("vscode");
+
+        std::fs::create_dir_all(home.join(".factory")).unwrap();
+        assert!(detect_tool(
+            "Factory Droid",
+            home.to_str().unwrap(),
+            &vscode_data
+        ));
+
+        std::fs::create_dir_all(home.join(".trae-cn")).unwrap();
+        assert!(detect_tool("Trae", home.to_str().unwrap(), &vscode_data));
+
+        std::fs::remove_dir_all(home.join(".trae-cn")).unwrap();
+        std::fs::create_dir_all(home.join(".trae")).unwrap();
+        assert!(detect_tool("Trae", home.to_str().unwrap(), &vscode_data));
+    }
+
+    #[test]
+    fn inject_icm_block_clinerules_preserves_existing_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let clinerules = tmp.path().join(".clinerules");
+        std::fs::write(&clinerules, "# My project rules\nAlways use tabs.\n").unwrap();
+
+        let block = "<!-- icm:start -->\n## Persistent memory (ICM)\n<!-- icm:end -->";
+        let status = inject_icm_block(&clinerules, block).unwrap();
+        assert!(status.ends_with("updated"), "unexpected status: {status}");
+
+        let content = std::fs::read_to_string(&clinerules).unwrap();
+        assert!(content.contains("Always use tabs."));
+        assert!(content.contains("<!-- icm:start -->"));
+
+        let second = inject_icm_block(&clinerules, block).unwrap();
+        assert!(
+            second.ends_with("already configured"),
+            "unexpected status: {second}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&clinerules)
+                .unwrap()
+                .matches("<!-- icm:start -->")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn install_skill_kilocode_rule_does_not_clobber_existing() {
+        let tmp = TempDir::new().unwrap();
+        let rules_dir = tmp.path().join(".kilocode/rules");
+
+        install_skill(&rules_dir, "icm.md", "initial rule\n", "Kilo Code rule").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(rules_dir.join("icm.md")).unwrap(),
+            "initial rule\n"
+        );
+
+        install_skill(&rules_dir, "icm.md", "replacement\n", "Kilo Code rule").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(rules_dir.join("icm.md")).unwrap(),
+            "initial rule\n"
         );
     }
 }
@@ -22074,11 +22952,90 @@ mod conversation_queue_tests {
         assert_eq!(m.created_at.to_rfc3339(), "2026-09-02T08:30:00+00:00");
         assert_eq!(m.last_accessed, m.created_at);
         match &m.source {
-            icm_core::MemorySource::Extracted { tool, project } => {
+            icm_core::MemorySource::Extracted {
+                tool,
+                project,
+                pending_ids,
+            } => {
                 assert_eq!(tool, "Bash,Read");
                 assert_eq!(project, "billing");
+                assert_eq!(pending_ids, &vec!["1", "2", "3"]);
             }
             other => panic!("expected an extracted source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fastembed_fallback_labels_source_with_pending_id_and_filters_junk() {
+        let store = Store::in_memory().unwrap();
+        let raw = concat!(
+            "To github.com:rtk-ai/icm.git\n",
+            "   abc1234..def5678  main -> main\n",
+            "remote: Resolving deltas: 100% (4/4), done.\n",
+            "42: let timeout_ms = 5000;\n",
+            "12→pub fn run_server(port: u16) -> Result<()> {\n",
+            "\"timeout_secs\": 30,\n",
+            "### Deployment notes for staging\n",
+            "The billing service defaults to port 8080 and requires PostgreSQL 16.\n",
+        );
+        store
+            .enqueue_pending_extraction("billing", "Bash", raw)
+            .unwrap();
+        let pending = store.list_pending_extractions(10).unwrap();
+        let expected_id = pending[0].0.clone();
+
+        let (stored, deleted) = extract_pending_drain_fastembed(&store, None, &pending).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(stored, 1);
+
+        let memories = store.get_by_topic("context-billing").unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(
+            memories[0].summary,
+            "The billing service defaults to port 8080 and requires PostgreSQL 16."
+        );
+        match &memories[0].source {
+            icm_core::MemorySource::Extracted {
+                tool,
+                project,
+                pending_ids,
+            } => {
+                assert_eq!(tool, "Bash");
+                assert_eq!(project, "billing");
+                assert_eq!(pending_ids, &vec![expected_id]);
+            }
+            other => panic!("expected an extracted source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn standalone_fact_line_rejects_tool_output_fragments() {
+        for bad in [
+            "To github.com:rtk-ai/icm.git",
+            "To https://github.com/rtk-ai/icm.git",
+            "   abc1234..def5678  main -> main",
+            "remote: Counting objects: 12, done.",
+            "Everything up-to-date",
+            "diff --git a/src/main.rs b/src/main.rs",
+            "@@ -10,4 +10,6 @@ fn main()",
+            "42: fn process_request(req: Request)",
+            "123 | pub struct Config { port: u16 }",
+            "12→use std::collections::HashMap;",
+            "\"source_type\": \"manual\",",
+            "{\"id\": \"abc\", \"ok\": true}",
+            "## Section Heading About Architecture",
+            "$ cargo test --workspace --offline",
+            "started mid sentence without capital letter.",
+        ] {
+            assert!(!is_standalone_fact_line(bad), "should reject: {bad}");
+        }
+        for good in [
+            "The billing service defaults to port 8080 and requires PostgreSQL 16.",
+            "0.10.42 shipped with the deduplication fix for duplicate memories.",
+            "2026 saw the migration from libsql to SQLite WAL mode.",
+            "Note: the migration runs automatically on first startup.",
+        ] {
+            assert!(is_standalone_fact_line(good), "should accept: {good}");
         }
     }
 
@@ -22223,6 +23180,80 @@ mod opencode_plugin_tests {
         assert!(is_icm_opencode_plugin(opencode_plugin_for(Some(2)).0));
         assert!(!is_icm_opencode_plugin(
             "export default definePlugin({ id: \"mine\" })"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod hermes_plugin_tests {
+    use super::*;
+
+    #[test]
+    fn generates_fail_open_plugin_with_absolute_binary_path() {
+        let bin = "/usr/local/bin/icm";
+        let py = render_hermes_plugin_init(bin);
+        assert!(py.contains(HERMES_PLUGIN_MARKER));
+        assert!(py.contains(&format!("ICM_BIN = \"{bin}\"")));
+        assert!(py.contains("def register(ctx):"));
+        assert!(py.contains("pre_tool_call"));
+        assert!(py.contains("except Exception:"));
+        assert!(is_icm_hermes_plugin(&py));
+        assert!(!is_icm_hermes_plugin("def register(ctx): pass\n"));
+
+        let yaml = render_hermes_plugin_yaml();
+        assert!(yaml.contains("name: icm"));
+    }
+
+    #[test]
+    fn escapes_special_chars_in_binary_path() {
+        let bin = r"C:\Program Files\ICM\icm.exe";
+        let py = render_hermes_plugin_init(bin);
+        assert!(py.contains(r#"ICM_BIN = "C:\\Program Files\\ICM\\icm.exe""#));
+    }
+
+    #[test]
+    fn install_hermes_plugin_is_idempotent_and_preserves_custom_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let plugin_dir = home.join(".hermes/plugins/icm");
+
+        // First install writes both files.
+        let status1 = install_hermes_plugin(home, "/opt/bin/icm").unwrap();
+        assert_eq!(status1, "installed");
+        assert!(plugin_dir.join("__init__.py").exists());
+        assert!(plugin_dir.join("plugin.yaml").exists());
+
+        // Second install with same binary is a no-op.
+        let status2 = install_hermes_plugin(home, "/opt/bin/icm").unwrap();
+        assert_eq!(status2, "already configured");
+
+        // Updating binary path updates the plugin in place.
+        let status3 = install_hermes_plugin(home, "/new/bin/icm").unwrap();
+        assert_eq!(status3, "updated");
+        let content = std::fs::read_to_string(plugin_dir.join("__init__.py")).unwrap();
+        assert!(content.contains(r#"ICM_BIN = "/new/bin/icm""#));
+
+        // User-owned plugin is never clobbered.
+        let custom = "# user custom plugin\ndef register(ctx):\n    pass\n";
+        std::fs::write(plugin_dir.join("__init__.py"), custom).unwrap();
+        let status4 = install_hermes_plugin(home, "/opt/bin/icm").unwrap();
+        assert!(status4.contains("left unchanged"), "got: {status4}");
+        assert_eq!(
+            std::fs::read_to_string(plugin_dir.join("__init__.py")).unwrap(),
+            custom
+        );
+    }
+
+    #[test]
+    fn detect_tool_recognizes_hermes_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vscode_data = tmp.path().join("vscode-nonexistent");
+        // With neither binary guaranteed nor ~/.hermes, check after creating dir.
+        std::fs::create_dir_all(tmp.path().join(".hermes")).unwrap();
+        assert!(detect_tool(
+            "Hermes",
+            &tmp.path().to_string_lossy(),
+            &vscode_data
         ));
     }
 }

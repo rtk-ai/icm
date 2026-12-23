@@ -141,6 +141,41 @@ pub fn extract_and_store_with_embedder(
     Ok(stored)
 }
 
+/// Candidate fact produced by the semantic/keyword pipeline without storing.
+pub(crate) struct CandidateFact {
+    pub(crate) topic: String,
+    pub(crate) content: String,
+    pub(crate) importance: Importance,
+    pub(crate) keyword: Option<String>,
+}
+
+/// Score text with the same pipeline as [`extract_and_store_with_embedder`],
+/// returning candidate facts so callers (such as `extract-pending`) can
+/// validate each line and attach provenance before storing.
+pub(crate) fn extract_candidate_facts(
+    text: &str,
+    project: &str,
+    embedder: Option<&dyn Embedder>,
+) -> Vec<CandidateFact> {
+    let facts: Vec<ScoredFact> = match embedder {
+        Some(emb) => match SemanticScorer::new(emb) {
+            Ok(scorer) => extract_facts_semantic(text, project, emb, &scorer)
+                .unwrap_or_else(|_| extract_facts_with_kind(text, project)),
+            Err(_) => extract_facts_with_kind(text, project),
+        },
+        None => extract_facts_with_kind(text, project),
+    };
+    facts
+        .into_iter()
+        .map(|(topic, content, importance, kind)| CandidateFact {
+            topic,
+            content,
+            importance,
+            keyword: kind.map(|k| k.as_tag().to_string()),
+        })
+        .collect()
+}
+
 /// Adapter that wraps `extract_facts` so its output shape matches
 /// the semantic path: `(topic, content, importance, Option<AnchorKind>)`.
 fn extract_facts_with_kind(text: &str, project: &str) -> Vec<ScoredFact> {
@@ -208,7 +243,7 @@ fn extract_facts_semantic(
 /// Clamp `value` to at most `cap`. `Importance` doesn't derive `Ord` (it
 /// would imply a numeric ranking that's not meaningful in all contexts),
 /// so map locally to a partial order: Critical > High > Medium > Low.
-fn cap_importance(value: Importance, cap: Importance) -> Importance {
+pub(crate) fn cap_importance(value: Importance, cap: Importance) -> Importance {
     let rank = |i: Importance| match i {
         Importance::Critical => 4,
         Importance::High => 3,

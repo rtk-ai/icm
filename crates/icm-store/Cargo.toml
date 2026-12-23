@@ -35,6 +35,7 @@ opensearch = ["dep:ureq", "dep:base64"]
 
 [dependencies]
 icm-core = { path = "../icm-core" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }

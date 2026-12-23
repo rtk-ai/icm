@@ -850,13 +850,14 @@ pub(crate) fn upsert_toml_key(content: &str, section: &str, key: &str, toml_valu
             continue;
         }
 
-        if in_target && !updated_key {
-            if let Some(indent_len) = matches_key(line, key) {
-                let indent = &line[..indent_len];
-                out.push(format!("{indent}{key} = {toml_value}"));
-                updated_key = true;
-                continue;
-            }
+        if in_target
+            && !updated_key
+            && let Some(indent_len) = matches_key(line, key)
+        {
+            let indent = &line[..indent_len];
+            out.push(format!("{indent}{key} = {toml_value}"));
+            updated_key = true;
+            continue;
         }
 
         out.push((*line).to_string());

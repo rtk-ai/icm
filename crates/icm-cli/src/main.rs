@@ -7027,6 +7027,7 @@ pub(crate) fn cmd_matches_icm_pattern(cmd: &str, pattern: &str) -> bool {
     cmd.contains(&format!("{pattern}.exe"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_init(
     mode: InitMode,
     force: bool,

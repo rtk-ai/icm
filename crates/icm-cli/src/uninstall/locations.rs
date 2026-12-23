@@ -578,6 +578,40 @@ pub(crate) fn build_locations(d: &DirContext) -> Vec<LocationSpec> {
         purge_data_only: false,
     });
 
+    // --- Factory Droid hooks ---
+    specs.push(LocationSpec {
+        label: "Factory Droid hooks",
+        path: d.home.join(".factory/hooks.json"),
+        kind: K::JsonConfig {
+            servers_key: None,
+            has_hooks: true,
+            hooks_field: F::Command,
+        },
+        purge_data_only: false,
+    });
+
+    // --- Trae hooks (global + per-project) ---
+    specs.push(LocationSpec {
+        label: "Trae hooks",
+        path: d.home.join(".trae/hooks.json"),
+        kind: K::JsonConfig {
+            servers_key: None,
+            has_hooks: true,
+            hooks_field: F::Command,
+        },
+        purge_data_only: false,
+    });
+    specs.push(LocationSpec {
+        label: "Trae hooks (cwd)",
+        path: d.cwd.join(".trae/hooks.json"),
+        kind: K::JsonConfig {
+            servers_key: None,
+            has_hooks: true,
+            hooks_field: F::Command,
+        },
+        purge_data_only: false,
+    });
+
     // --- Cwd instruction files (written by `icm init` at the cwd it ran in) ---
     let cwd_md_files: &[(&str, &str)] = &[
         ("CLAUDE.md (cwd)", "CLAUDE.md"),
@@ -588,6 +622,7 @@ pub(crate) fn build_locations(d: &DirContext) -> Vec<LocationSpec> {
         ),
         ("Windsurf rules (cwd)", ".windsurfrules"),
         ("Aider conventions (cwd)", ".aider.conventions.md"),
+        ("Cline rules (cwd)", ".clinerules"),
     ];
     for (label, rel) in cwd_md_files {
         specs.push(LocationSpec {
@@ -597,6 +632,12 @@ pub(crate) fn build_locations(d: &DirContext) -> Vec<LocationSpec> {
             purge_data_only: false,
         });
     }
+    specs.push(LocationSpec {
+        label: "Kilo Code rule (cwd)",
+        path: d.cwd.join(".kilocode/rules/icm.md"),
+        kind: K::OwnedFile,
+        purge_data_only: false,
+    });
 
     // --- Data (--purge-data) ---
     if let Some(data) = icm_data_dir() {
@@ -708,8 +749,13 @@ mod tests {
             "Hermes AGENTS.md",
             "Amazon Q MCP",
             "Continue.dev",
+            "Factory Droid hooks",
+            "Trae hooks",
+            "Trae hooks (cwd)",
             "CLAUDE.md (cwd)",
             "AGENTS.md (cwd)",
+            "Cline rules (cwd)",
+            "Kilo Code rule (cwd)",
         ] {
             assert!(
                 labels.contains(&expected),

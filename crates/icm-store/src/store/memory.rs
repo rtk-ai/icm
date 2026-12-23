@@ -29,6 +29,89 @@ impl SqliteStore {
             }
         }
     }
+
+    /// Compute health metrics for every topic in a single `GROUP BY topic` query,
+    /// ordered by topic name. Eliminates the N+1 query loop in callers like MCP `tool_health`.
+    pub fn all_topic_health(&self) -> IcmResult<Vec<TopicHealth>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT
+                    topic,
+                    COUNT(*),
+                    AVG(weight),
+                    AVG(CAST(access_count AS REAL)),
+                    MIN(created_at),
+                    MAX(created_at),
+                    MAX(last_accessed),
+                    SUM(CASE WHEN weight < 0.5
+                         AND julianday('now') - julianday(last_accessed) > 14
+                         THEN 1 ELSE 0 END)
+                 FROM memories
+                 GROUP BY topic
+                 ORDER BY topic",
+            )
+            .map_err(db_err)?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let topic: String = row.get(0)?;
+                let entry_count: usize = row.get(1)?;
+                let avg_weight: f32 = row.get(2)?;
+                let avg_access: f32 = row.get(3)?;
+                let oldest_str: Option<String> = row.get(4)?;
+                let newest_str: Option<String> = row.get(5)?;
+                let last_accessed_str: Option<String> = row.get(6)?;
+                let stale_count: usize = row.get(7)?;
+                Ok(build_topic_health(
+                    topic,
+                    entry_count,
+                    avg_weight,
+                    avg_access,
+                    oldest_str.as_deref(),
+                    newest_str.as_deref(),
+                    last_accessed_str.as_deref(),
+                    stale_count,
+                ))
+            })
+            .map_err(db_err)?;
+
+        collect_rows(rows)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_topic_health(
+    topic: String,
+    entry_count: usize,
+    avg_weight: f32,
+    avg_access_count: f32,
+    oldest_str: Option<&str>,
+    newest_str: Option<&str>,
+    last_accessed_str: Option<&str>,
+    stale_count: usize,
+) -> TopicHealth {
+    let parse_dt = |s: &str| -> Option<DateTime<Utc>> {
+        match DateTime::parse_from_rfc3339(s) {
+            Ok(d) => Some(d.with_timezone(&Utc)),
+            Err(e) => {
+                tracing::warn!("invalid timestamp '{}': {}", s, e);
+                None
+            }
+        }
+    };
+
+    TopicHealth {
+        topic,
+        entry_count,
+        avg_weight,
+        avg_access_count,
+        oldest: oldest_str.and_then(parse_dt),
+        newest: newest_str.and_then(parse_dt),
+        last_accessed: last_accessed_str.and_then(parse_dt),
+        needs_consolidation: entry_count > 5,
+        stale_count,
+    }
 }
 
 impl MemoryStore for SqliteStore {
@@ -774,27 +857,16 @@ impl MemoryStore for SqliteStore {
             return Err(IcmError::NotFound(format!("topic: {topic}")));
         }
 
-        let parse_dt = |s: &str| -> Option<DateTime<Utc>> {
-            match DateTime::parse_from_rfc3339(s) {
-                Ok(d) => Some(d.with_timezone(&Utc)),
-                Err(e) => {
-                    tracing::warn!("invalid timestamp '{}': {}", s, e);
-                    None
-                }
-            }
-        };
-
-        Ok(TopicHealth {
-            topic: topic.to_string(),
+        Ok(build_topic_health(
+            topic.to_string(),
             entry_count,
             avg_weight,
-            avg_access_count: avg_access,
-            oldest: oldest_str.as_deref().and_then(parse_dt),
-            newest: newest_str.as_deref().and_then(parse_dt),
-            last_accessed: last_accessed_str.as_deref().and_then(parse_dt),
-            needs_consolidation: entry_count > 5,
+            avg_access,
+            oldest_str.as_deref(),
+            newest_str.as_deref(),
+            last_accessed_str.as_deref(),
             stale_count,
-        })
+        ))
     }
 
     fn stats(&self) -> IcmResult<StoreStats> {

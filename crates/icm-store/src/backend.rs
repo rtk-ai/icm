@@ -789,6 +789,29 @@ impl Store {
     pub fn list_topics_with_prefix(&self, prefix: Option<&str>) -> IcmResult<Vec<(String, usize)>> {
         dispatch!(self, list_topics_with_prefix(prefix))
     }
+    /// Compute health metrics for every topic.
+    ///
+    /// Uses a single `GROUP BY topic` query on SQLite and falls back to
+    /// `list_topics()` + `topic_health(topic)` on remote backends.
+    pub fn all_topic_health(&self) -> IcmResult<Vec<TopicHealth>> {
+        match self {
+            #[cfg(feature = "backend-sqlite")]
+            Store::Sqlite(s) => s.all_topic_health(),
+            #[cfg(any(feature = "postgres", feature = "opensearch"))]
+            _ => {
+                let topics = self.list_topics()?;
+                let mut results = Vec::with_capacity(topics.len());
+                for (topic, _) in &topics {
+                    match self.topic_health(topic) {
+                        Ok(h) => results.push(h),
+                        Err(IcmError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(results)
+            }
+        }
+    }
     pub fn detect_patterns(
         &self,
         topic: &str,

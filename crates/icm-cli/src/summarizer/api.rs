@@ -504,44 +504,54 @@ impl ApiSummarizer {
         //   whatever host `Location` names;
         // - connect timeout: fixed at 30s by default, ignoring the request
         //   timeout, so `timeout_secs = 5` used to wait 30s on a dead host.
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(remaining.min(CONNECT_TIMEOUT_MAX))
-            .build();
-        let mut http = agent.post(url).timeout(remaining);
+        let agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_connect(Some(remaining.min(CONNECT_TIMEOUT_MAX)))
+            .timeout_send_request(Some(remaining))
+            .timeout_recv_response(Some(remaining))
+            .timeout_recv_body(Some(remaining))
+            .build()
+            .new_agent();
+        let mut http = agent.post(url);
         match self.flavor {
             Flavor::Anthropic => {
-                http = http.set("anthropic-version", ANTHROPIC_VERSION);
+                http = http.header("anthropic-version", ANTHROPIC_VERSION);
                 if !key.is_empty() {
-                    http = http.set("x-api-key", key);
+                    http = http.header("x-api-key", key);
                 }
                 if let Some(id) = &self.workspace_id {
-                    http = http.set("anthropic-workspace-id", id);
+                    http = http.header("anthropic-workspace-id", id);
                 }
             }
             Flavor::OpenAi => {
                 if !key.is_empty() {
-                    http = http.set("authorization", &format!("Bearer {key}"));
+                    http = http.header("authorization", &format!("Bearer {key}"));
                 }
             }
             Flavor::Google => {
                 if !key.is_empty() {
-                    http = http.set("x-goog-api-key", key);
+                    http = http.header("x-goog-api-key", key);
                 }
             }
         }
 
         let started = Instant::now();
-        match http.send_json(body) {
-            Ok(resp) => {
-                let status = resp.status();
+        let payload = serde_json::to_string(body).map_err(|e| Failed::fatal(e.into()))?;
+        match http
+            .header("content-type", "application/json")
+            .send(payload)
+        {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
                 // With redirects off, ureq hands a 3xx back as a success.
                 if (300..400).contains(&status) {
-                    let (target, advice) = redirect_target(
-                        resp.header("location").unwrap_or_default(),
-                        &self.base_url,
-                        key,
-                    );
+                    let location = resp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    let (target, advice) = redirect_target(location, &self.base_url, key);
                     return Err(Failed::fatal(anyhow!(
                         "{name}: {} answered with a redirect (HTTP {status}) to {target} — \
                          ICM does not follow redirects on API calls, so the key is never \
@@ -549,7 +559,28 @@ impl ApiSummarizer {
                         self.base_url,
                     )));
                 }
-                resp.into_string().map_err(|e| {
+                if status >= 400 {
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_retry_after);
+                    let body = resp.body_mut().read_to_string().unwrap_or_default();
+                    let retry = match status {
+                        408 | 500..=599 => Retry::After(retry_after),
+                        // A spent quota keeps failing; a rate limit clears.
+                        429 if !quota_exhausted(&body) => Retry::After(retry_after),
+                        _ => Retry::No,
+                    };
+                    return Err(Failed {
+                        error: None,
+                        status: Some(status),
+                        retry_after,
+                        body,
+                        retry,
+                    });
+                }
+                resp.body_mut().read_to_string().map_err(|e| {
                     Failed::fatal(if is_timeout(&e) {
                         self.timeout_error(configured_timeout)
                     } else {
@@ -557,27 +588,14 @@ impl ApiSummarizer {
                     })
                 })
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let retry_after = resp.header("retry-after").and_then(parse_retry_after);
-                let body = resp.into_string().unwrap_or_default();
-                let retry = match code {
-                    408 | 500..=599 => Retry::After(retry_after),
-                    // A spent quota keeps failing; a rate limit clears.
-                    429 if !quota_exhausted(&body) => Retry::After(retry_after),
-                    _ => Retry::No,
-                };
-                Err(Failed {
-                    error: None,
-                    status: Some(code),
-                    retry_after,
-                    body,
-                    retry,
-                })
-            }
-            Err(ureq::Error::Transport(t)) => {
-                let connecting = t.kind() == ureq::ErrorKind::ConnectionFailed
-                    || t.kind() == ureq::ErrorKind::Dns;
-                if is_timeout(&t) {
+            Err(e) => {
+                let connecting = matches!(
+                    e,
+                    ureq::Error::ConnectionFailed
+                        | ureq::Error::HostNotFound
+                        | ureq::Error::Timeout(ureq::Timeout::Connect)
+                );
+                if is_timeout(&e) {
                     // A timeout has spent its budget, and the request may
                     // have been processed (and billed): never retried.
                     return Err(Failed::fatal(if connecting {
@@ -593,12 +611,12 @@ impl ApiSummarizer {
                 }
                 let error = anyhow!(
                     "{name} request failed: {} — check network access{}",
-                    redact(&t.to_string(), key),
+                    redact(&e.to_string(), key),
                     self.base_url_hint(),
                 );
                 // Refused, DNS hiccup, connection dropped before any
                 // response: nothing was processed, safe to try again.
-                let retryable = connecting || t.kind() == ureq::ErrorKind::Io;
+                let retryable = connecting || matches!(e, ureq::Error::Io(_));
                 Err(Failed {
                     error: Some(error),
                     status: None,
@@ -1367,10 +1385,11 @@ fn resolve_base_url(flavor: Flavor, configured: &str) -> Result<Endpoint> {
              optional `:port` between 0 and 65535 are accepted"
         )
     })?;
-    let seen_by_client = ureq::request("POST", url)
-        .request_url()
-        .map(|parsed| parsed.host().trim_matches(['[', ']']).to_ascii_lowercase())
-        .ok();
+    let seen_by_client = url.parse::<ureq::http::Uri>().ok().and_then(|parsed| {
+        parsed
+            .host()
+            .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+    });
     // IP addresses are compared as addresses: the client normalizes them
     // (`[0:0:0:0:0:0:0:1]` is `::1`), and a valid address must not be
     // refused for how it is written.
@@ -1524,6 +1543,12 @@ fn warn_cleartext_once(name: &str, base_url: &str) {
 fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(e) = current {
+        if matches!(
+            e.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::Timeout(_))
+        ) {
+            return true;
+        }
         if let Some(io) = e.downcast_ref::<std::io::Error>()
             && matches!(
                 io.kind(),

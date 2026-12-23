@@ -16,9 +16,9 @@ default = []
 # bottling CI, issue #345). rustls is vendored, so this removes the
 # dependency entirely rather than just working around it in one packaging
 # channel.
-embeddings = ["fastembed", "directories", "cachedir", "fastembed/hf-hub-rustls-tls", "fastembed/fancy-regex"]
+embeddings = ["fastembed", "directories", "cachedir", "fastembed/hf-hub-rustls-tls"]
 # Static onnxruntime downloaded at build time (default; needs network at build).
-embeddings-static = ["embeddings", "fastembed/ort-download-binaries-rustls-tls"]
+embeddings-static = ["embeddings", "fastembed/ort-download-binaries"]
 # onnxruntime loaded dynamically at runtime — builds with NO network, so the
 # binary is homebrew-core-buildable with embeddings (the runtime lib is resolved
 # at first use). See issue #345.

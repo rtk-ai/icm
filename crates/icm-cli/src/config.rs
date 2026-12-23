@@ -303,12 +303,13 @@ pub struct RecallConfig {
     pub server_limit: usize,
     /// How long the hook waits for the server, in milliseconds.
     pub server_timeout_ms: u64,
-    /// Rerank `icm recall` results with a `/v1/systemone` decision model.
-    /// `"jev"` / `"jev:<model>"`: TypeSafe's hosted Jev API (needs
-    /// `TYPESAFE_API_KEY`). `"laya"` / `"laya:<model>"`: a Laya server
-    /// (`laya-serve`), local by default. The query and the candidate
-    /// memories are sent to that server. Empty (default): off. The prompt
-    /// hook never reranks.
+    /// Rerank `icm recall` results with a local ONNX cross-encoder or a
+    /// `/v1/systemone` decision model. `"local"` / `"local:<model>"`: local
+    /// ONNX cross-encoder via `fastembed` (defaults to `bge-v2-m3`; runs
+    /// offline after the initial model download). `"jev"` / `"jev:<model>"`:
+    /// TypeSafe's hosted Jev API (needs `TYPESAFE_API_KEY`). `"laya"` /
+    /// `"laya:<model>"`: a Laya server (`laya-serve`), local by default.
+    /// Empty (default): off. The prompt hook never reranks.
     pub reranker: String,
     /// Endpoint override. Empty: api.typesafe.ai for Jev,
     /// `http://127.0.0.1:8000/v1/systemone` for Laya.

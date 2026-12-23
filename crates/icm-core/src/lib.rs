@@ -27,6 +27,7 @@ pub mod feedback;
 pub mod feedback_store;
 pub mod fusion;
 pub mod learn;
+pub mod local_reranker;
 pub mod memoir;
 pub mod memoir_store;
 pub mod memory;
@@ -57,6 +58,9 @@ pub use fastembed_embedder::{DEFAULT_MODEL as DEFAULT_EMBEDDING_MODEL, FastEmbed
 pub use feedback::{Feedback, FeedbackStats};
 pub use feedback_store::FeedbackStore;
 pub use fusion::{FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance, rrf_fuse};
+#[cfg(feature = "embeddings")]
+pub use local_reranker::LocalReranker;
+pub use local_reranker::{DEFAULT_RERANKER_MODEL, canonical_reranker_model};
 pub use memoir::{
     Concept, ConceptLink, ENTITY_NAMESPACE, Label, Memoir, MemoirStats, Ontology, Relation,
     RelationRule, TYPE_NAMESPACE, concept_type, ontology_violations,

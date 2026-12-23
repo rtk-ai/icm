@@ -1,12 +1,16 @@
-//! Optional reranking of `icm recall` results with a System One decision
-//! model over the `/v1/systemone` wire protocol: TypeSafe's hosted Jev, or a
-//! Laya server (`laya-serve`, open weights) speaking the same protocol.
+//! Optional reranking of `icm recall` results with either a local ONNX
+//! cross-encoder (`fastembed`) or a System One decision model over the
+//! `/v1/systemone` wire protocol: TypeSafe's hosted Jev, or a Laya server
+//! (`laya-serve`, open weights) speaking the same protocol.
 //!
-//! Enabled by `[recall] reranker`: `"jev"` / `"jev:<model>"` calls
-//! api.typesafe.ai with `TYPESAFE_API_KEY`; `"laya"` / `"laya:<model>"` calls
-//! a Laya server, `http://127.0.0.1:8000/v1/systemone` unless
-//! `reranker_url` says otherwise. Either way the query and the candidate
-//! memory text are sent to that server. Empty (the default): off.
+//! Enabled by `[recall] reranker`:
+//! - `"local"` / `"local:<model>"`: local ONNX cross-encoder via `fastembed`
+//!   (defaults to `rozgo/bge-reranker-v2-m3`; runs completely offline after
+//!   the initial model download).
+//! - `"jev"` / `"jev:<model>"`: calls api.typesafe.ai with `TYPESAFE_API_KEY`.
+//! - `"laya"` / `"laya:<model>"`: calls a Laya server,
+//!   `http://127.0.0.1:8000/v1/systemone` unless `reranker_url` says otherwise.
+//! - Empty (the default): off.
 //!
 //! Every candidate is scored in one batched request, each as an independent
 //! yes/no (`noul`) question; the score is the probability of "yes".
@@ -39,6 +43,8 @@
 //! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 //! USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+#[cfg(feature = "embeddings")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -59,24 +65,67 @@ multiple passages.";
 const CRITERIA_FALSE: &str = "The candidate passage is merely on a similar topic or project; \
 it does not supply the specific information the query requires.";
 
-/// A configured reranker: where to send the request and with what.
+#[derive(Debug, Clone)]
+enum Backend {
+    Remote {
+        endpoint: String,
+        /// `None` lets a Laya server pick its checkpoint.
+        model: Option<String>,
+        /// Bearer token. Required for Jev, optional for Laya.
+        api_key: Option<String>,
+        timeout: Duration,
+    },
+    #[cfg(feature = "embeddings")]
+    Local {
+        model: String,
+        runner: Arc<icm_core::LocalReranker>,
+    },
+}
+
+impl PartialEq for Backend {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Remote {
+                    endpoint: e1,
+                    model: m1,
+                    api_key: k1,
+                    timeout: t1,
+                },
+                Self::Remote {
+                    endpoint: e2,
+                    model: m2,
+                    api_key: k2,
+                    timeout: t2,
+                },
+            ) => e1 == e2 && m1 == m2 && k1 == k2 && t1 == t2,
+            #[cfg(feature = "embeddings")]
+            (Self::Local { model: m1, .. }, Self::Local { model: m2, .. }) => m1 == m2,
+            #[cfg(feature = "embeddings")]
+            _ => false,
+        }
+    }
+}
+
+/// A configured reranker: either a remote `/v1/systemone` endpoint (`Jev` /
+/// `Laya`) or a local ONNX cross-encoder (`Local`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reranker {
-    /// `"Jev"` or `"Laya"`, for messages.
+    /// `"Jev"`, `"Laya"`, or `"Local"`, for messages.
     pub name: &'static str,
-    pub endpoint: String,
-    /// `None` lets a Laya server pick its checkpoint.
-    pub model: Option<String>,
-    /// Bearer token. Required for Jev, optional for Laya.
-    pub api_key: Option<String>,
-    pub timeout: Duration,
+    backend: Backend,
+}
+
+fn resolve_local_model(model: Option<&str>) -> Result<&'static str> {
+    let spec = model.unwrap_or(icm_core::DEFAULT_RERANKER_MODEL);
+    icm_core::canonical_reranker_model(spec).map_err(Into::into)
 }
 
 impl Reranker {
     /// The reranker `[recall]` selects, or `None` when `reranker` is empty.
-    /// Fails on an unknown kind, a configuration mistake the user must see.
-    /// Jev without its key is `None` with a warning on stderr: like any
-    /// other reranker failure, recall then answers without reranking.
+    /// Fails on an unknown kind or model, a configuration mistake the user
+    /// must see. Jev without its key is `None` with a warning on stderr: like
+    /// any other reranker failure, recall then answers without reranking.
     /// A plain-http `reranker_url` to another host warns (on stderr) that
     /// the key, the query and the memories would travel in clear.
     pub fn from_config(cfg: &RecallConfig) -> Result<Option<Self>> {
@@ -88,6 +137,28 @@ impl Reranker {
             Some((k, m)) => (k.trim(), Some(m.trim()).filter(|m| !m.is_empty())),
             None => (spec, None),
         };
+        if kind == "local" {
+            let canonical = resolve_local_model(model)?;
+            #[cfg(feature = "embeddings")]
+            {
+                let runner = Arc::new(icm_core::LocalReranker::try_with_model(canonical)?);
+                return Ok(Some(Self {
+                    name: "Local",
+                    backend: Backend::Local {
+                        model: canonical.to_string(),
+                        runner,
+                    },
+                }));
+            }
+            #[cfg(not(feature = "embeddings"))]
+            {
+                bail!(
+                    "[recall] reranker = {spec:?} (model {canonical}) requires a binary built \
+                     with the `embeddings` feature; rebuild with `--features embeddings-static` \
+                     or `--features embeddings-dynamic`, or use a remote reranker (\"jev\" / \"laya\")"
+                );
+            }
+        }
         let (name, default_url, default_key_env, model) = match kind {
             "jev" => (
                 "Jev",
@@ -102,8 +173,8 @@ impl Reranker {
                 model.map(String::from),
             ),
             other => bail!(
-                "[recall] reranker = {other:?} is not supported: use \"jev\", \"jev:<model>\", \
-                 \"laya\" or \"laya:<model>\", or \"\" to turn reranking off"
+                "[recall] reranker = {other:?} is not supported: use \"local\", \"local:<model>\", \
+                 \"jev\", \"jev:<model>\", \"laya\" or \"laya:<model>\", or \"\" to turn reranking off"
             ),
         };
         let key_env = match cfg.reranker_api_key_env.trim() {
@@ -130,11 +201,23 @@ impl Reranker {
         }
         Ok(Some(Self {
             name,
-            endpoint,
-            model,
-            api_key,
-            timeout: Duration::from_millis(cfg.reranker_timeout_ms.max(1)),
+            backend: Backend::Remote {
+                endpoint,
+                model,
+                api_key,
+                timeout: Duration::from_millis(cfg.reranker_timeout_ms.max(1)),
+            },
         }))
+    }
+
+    /// Configured model name, if pinned or local (`None` for server-routed Laya).
+    #[cfg(test)]
+    fn model(&self) -> Option<&str> {
+        match &self.backend {
+            Backend::Remote { model, .. } => model.as_deref(),
+            #[cfg(feature = "embeddings")]
+            Backend::Local { model, .. } => Some(model.as_str()),
+        }
     }
 
     /// Score `documents` against `query`: one score per document, in order.
@@ -142,23 +225,36 @@ impl Reranker {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
-            .build()
-            .new_agent();
-        let mut request = agent.post(&self.endpoint);
-        if let Some(key) = &self.api_key {
-            request = request.header("authorization", &format!("Bearer {key}"));
+        match &self.backend {
+            Backend::Remote {
+                endpoint,
+                model,
+                api_key,
+                timeout,
+            } => {
+                let agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(*timeout))
+                    .build()
+                    .new_agent();
+                let mut request = agent.post(endpoint);
+                if let Some(key) = api_key {
+                    request = request.header("authorization", &format!("Bearer {key}"));
+                }
+                let response = request.send_json(build_request(model.as_deref(), query, documents));
+                // Never echo the response body or key: the body may quote private memory text.
+                let name = self.name;
+                let body: Value = match response {
+                    Ok(mut resp) => resp.body_mut().read_json()?,
+                    Err(ureq::Error::StatusCode(code)) => {
+                        bail!("{name} reranking failed (HTTP {code})")
+                    }
+                    Err(_) => bail!("{name} reranking request failed or timed out"),
+                };
+                scores(&body, documents.len())
+            }
+            #[cfg(feature = "embeddings")]
+            Backend::Local { runner, .. } => runner.score(query, documents).map_err(Into::into),
         }
-        let response = request.send_json(build_request(self.model.as_deref(), query, documents));
-        // Never echo the response body or key: the body may quote private memory text.
-        let name = self.name;
-        let body: Value = match response {
-            Ok(mut resp) => resp.body_mut().read_json()?,
-            Err(ureq::Error::StatusCode(code)) => bail!("{name} reranking failed (HTTP {code})"),
-            Err(_) => bail!("{name} reranking request failed or timed out"),
-        };
-        scores(&body, documents.len())
     }
 }
 
@@ -332,10 +428,12 @@ mod tests {
     fn empty_candidates_make_no_request() {
         let r = Reranker {
             name: "Laya",
-            endpoint: "http://127.0.0.1:9/unused".into(),
-            model: None,
-            api_key: None,
-            timeout: Duration::from_millis(1),
+            backend: Backend::Remote {
+                endpoint: "http://127.0.0.1:9/unused".into(),
+                model: None,
+                api_key: None,
+                timeout: Duration::from_millis(1),
+            },
         };
         assert!(r.score("q", &[]).unwrap().is_empty());
     }
@@ -349,20 +447,93 @@ mod tests {
         let laya = Reranker::from_config(&cfg("laya", "", "ICM_TEST_UNSET_KEY_VAR"))
             .unwrap()
             .unwrap();
-        assert_eq!(laya.endpoint, LAYA_ENDPOINT);
-        assert_eq!(laya.model, None);
-        assert_eq!(laya.api_key, None);
+        assert_eq!(laya.name, "Laya");
+        match &laya.backend {
+            Backend::Remote {
+                endpoint,
+                model,
+                api_key,
+                ..
+            } => {
+                assert_eq!(endpoint, LAYA_ENDPOINT);
+                assert_eq!(*model, None);
+                assert_eq!(*api_key, None);
+            }
+            #[cfg(feature = "embeddings")]
+            Backend::Local { .. } => panic!("expected remote backend for laya"),
+        }
         let pinned = Reranker::from_config(&cfg("laya:english", "http://h:1/v1/systemone", ""))
             .unwrap()
             .unwrap();
-        assert_eq!(pinned.model.as_deref(), Some("english"));
-        assert_eq!(pinned.endpoint, "http://h:1/v1/systemone");
+        assert_eq!(pinned.model(), Some("english"));
+        match &pinned.backend {
+            Backend::Remote { endpoint, .. } => assert_eq!(endpoint, "http://h:1/v1/systemone"),
+            #[cfg(feature = "embeddings")]
+            Backend::Local { .. } => panic!("expected remote backend for laya"),
+        }
 
         // Jev without its key: no reranker (recall falls back), not an error.
         assert_eq!(
             Reranker::from_config(&cfg("jev", "", "ICM_TEST_UNSET_KEY_VAR")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn config_local_reranker_models_and_errors() {
+        // Pure model resolution always works regardless of `embeddings` feature.
+        let cases = [
+            ("local", "rozgo/bge-reranker-v2-m3"),
+            ("local:", "rozgo/bge-reranker-v2-m3"),
+            ("local:bge-base", "BAAI/bge-reranker-base"),
+            (
+                "local:jina-v2-multilingual",
+                "jinaai/jina-reranker-v2-base-multilingual",
+            ),
+            ("local:jina-v1-turbo", "jinaai/jina-reranker-v1-turbo-en"),
+        ];
+
+        for (spec, expected_model) in cases {
+            let model_arg = spec
+                .split_once(':')
+                .and_then(|(_, m)| Some(m.trim()).filter(|m| !m.is_empty()));
+            assert_eq!(
+                resolve_local_model(model_arg).unwrap(),
+                expected_model,
+                "spec {spec:?}"
+            );
+
+            let res = Reranker::from_config(&cfg(spec, "", ""));
+            #[cfg(feature = "embeddings")]
+            {
+                let r = res.unwrap().unwrap();
+                assert_eq!(r.name, "Local");
+                assert_eq!(r.model(), Some(expected_model));
+                assert!(r.score("q", &[]).unwrap().is_empty());
+            }
+            #[cfg(not(feature = "embeddings"))]
+            {
+                let err = res.unwrap_err().to_string();
+                assert!(
+                    err.contains("embeddings"),
+                    "expected embeddings-feature hint for {spec:?}, got: {err}"
+                );
+                assert!(
+                    err.contains(expected_model),
+                    "expected resolved model {expected_model} in error for {spec:?}, got: {err}"
+                );
+            }
+        }
+
+        // Unknown local model fails upfront with a clear list of supported models
+        // both with and without the `embeddings` feature.
+        let err = Reranker::from_config(&cfg("local:unknown-model", "", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bge-v2-m3"), "{err}");
+        assert!(err.contains("bge-base"), "{err}");
+        assert!(err.contains("jina-v2-multilingual"), "{err}");
+        assert!(err.contains("jina-v1-turbo"), "{err}");
     }
 
     #[test]

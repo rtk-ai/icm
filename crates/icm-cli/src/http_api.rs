@@ -404,7 +404,8 @@ pub async fn run_http_server(
                 "[icm http] listening on https://{local} (certificate {})",
                 tls.cert.display()
             );
-            let mut server = axum_server::from_tcp_rustls(listener, config);
+            let mut server = axum_server::from_tcp_rustls(listener, config)
+                .map_err(|e| anyhow::anyhow!("failed to bind https listener on {local}: {e}"))?;
             limit_headers(server.http_builder(), opts.header_timeout);
             server
                 .serve(app.into_make_service())
@@ -413,7 +414,8 @@ pub async fn run_http_server(
         }
         None => {
             eprintln!("[icm http] listening on http://{local}");
-            let mut server = axum_server::from_tcp(listener);
+            let mut server = axum_server::from_tcp(listener)
+                .map_err(|e| anyhow::anyhow!("failed to bind http listener on {local}: {e}"))?;
             limit_headers(server.http_builder(), opts.header_timeout);
             server
                 .serve(app.into_make_service())

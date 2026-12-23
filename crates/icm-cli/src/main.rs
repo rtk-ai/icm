@@ -7097,6 +7097,11 @@ fn cmd_init(
             ),
             ("VS Code", vscode_data.join("mcp.json"), "servers"),
             ("Gemini", gemini_dir.join("settings.json"), "mcpServers"),
+            (
+                "Antigravity",
+                gemini_dir.join("antigravity/mcp_config.json"),
+                "mcpServers",
+            ),
             // --- Terminal tools ---
             (
                 "Amp",
@@ -7329,6 +7334,9 @@ icm topics                                # list all topics\n\
             ("Claude Code", "Claude Code", claude_dir.join("CLAUDE.md")),
             ("Codex", "Codex CLI", codex_dir.join("AGENTS.md")),
             ("Gemini", "Gemini", gemini_dir.join("GEMINI.md")),
+            // Antigravity shares ~/.gemini/GEMINI.md with Gemini CLI;
+            // `inject_icm_block` is idempotent on the icm:start marker.
+            ("Antigravity", "Antigravity", gemini_dir.join("GEMINI.md")),
             // Pi reads AGENTS.md from ~/.pi/agent/ and parent dirs.
             // Global instruction file follows the same shape as Codex.
             ("Pi", "Pi", PathBuf::from(&home).join(".pi/agent/AGENTS.md")),
@@ -9897,6 +9905,16 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
         "Windsurf" => binary_in_path("windsurf"),
         "VS Code" => vscode_present(),
         "Gemini" => binary_in_path("gemini"),
+        // Google Antigravity (IDE / CLI) — check the binary (`antigravity`
+        // or `agy`), falling back to the `~/.gemini/antigravity` config
+        // dir (honoring `GEMINI_CONFIG_DIR`).
+        "Antigravity" => {
+            binary_in_path("antigravity")
+                || binary_in_path("agy")
+                || crate::cli_config_dir("GEMINI_CONFIG_DIR", ".gemini", home)
+                    .join("antigravity")
+                    .exists()
+        }
         "Amp" => binary_in_path("amp"),
         "Amazon Q" => binary_in_path("q"),
         // VS Code extensions: require VS Code AND the extension's globalStorage dir
@@ -9983,6 +10001,77 @@ mod binary_in_path_tests {
         assert!(!binary_in_path(
             "icm-test-binary-that-almost-certainly-does-not-exist-anywhere"
         ));
+    }
+
+    #[test]
+    fn antigravity_mcp_config_preserves_existing_entries_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join(".gemini/antigravity/mcp_config.json");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            r#"{
+  "otherTopLevel": true,
+  "mcpServers": {
+    "existing-server": {
+      "command": "node",
+      "args": ["server.js"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let entry = serde_json::json!({
+            "command": "/usr/local/bin/icm",
+            "args": ["serve"],
+            "env": {}
+        });
+
+        let status = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status, "configured");
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed["otherTopLevel"], serde_json::json!(true));
+        assert_eq!(
+            parsed["mcpServers"]["existing-server"]["command"],
+            serde_json::json!("node")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["command"],
+            serde_json::json!("/usr/local/bin/icm")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["args"],
+            serde_json::json!(["serve"])
+        );
+
+        let status_again = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status_again, "already configured");
+    }
+
+    #[test]
+    fn antigravity_mcp_config_creates_missing_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join(".gemini/antigravity/mcp_config.json");
+        assert!(!config_path.exists());
+
+        let entry = serde_json::json!({
+            "command": "/usr/local/bin/icm",
+            "args": ["serve"],
+            "env": {}
+        });
+
+        let status = inject_mcp_server(&config_path, "icm", &entry, "mcpServers").unwrap();
+        assert_eq!(status, "configured");
+
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["icm"]["command"],
+            serde_json::json!("/usr/local/bin/icm")
+        );
     }
 }
 

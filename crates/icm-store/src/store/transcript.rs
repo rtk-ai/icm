@@ -179,43 +179,62 @@ impl TranscriptStore for SqliteStore {
         );
         let conn = &self.conn;
 
-        // Ensure the session exists — referential integrity check is friendlier
-        // than raw FK failure.
-        let session_exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                params![session_id],
-                |r| r.get(0),
+        // Wrap existence check + message insert + session updated_at bump
+        // in a single immediate write transaction so concurrent writers
+        // never interleave or leave updated_at stale on failure.
+        conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+
+        let result = (|| -> IcmResult<String> {
+            // Ensure the session exists — referential integrity check is friendlier
+            // than raw FK failure.
+            let session_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !session_exists {
+                return Err(IcmError::NotFound(format!(
+                    "session {} does not exist",
+                    session_id
+                )));
+            }
+
+            let ts = msg.ts.to_rfc3339();
+            conn.execute(
+                "INSERT INTO messages (id, session_id, role, content, tool_name, tokens, ts, metadata)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    msg.id,
+                    msg.session_id,
+                    msg.role.as_str(),
+                    msg.content,
+                    msg.tool_name,
+                    msg.tokens,
+                    ts,
+                    msg.metadata,
+                ],
             )
             .map_err(db_err)?;
-        if !session_exists {
-            return Err(IcmError::NotFound(format!(
-                "session {} does not exist",
-                session_id
-            )));
-        }
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+                params![ts, session_id],
+            )
+            .map_err(db_err)?;
+            Ok(msg.id)
+        })();
 
-        conn.execute(
-            "INSERT INTO messages (id, session_id, role, content, tool_name, tokens, ts, metadata)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                msg.id,
-                msg.session_id,
-                msg.role.as_str(),
-                msg.content,
-                msg.tool_name,
-                msg.tokens,
-                msg.ts.to_rfc3339(),
-                msg.metadata,
-            ],
-        )
-        .map_err(db_err)?;
-        conn.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![msg.ts.to_rfc3339(), session_id],
-        )
-        .map_err(db_err)?;
-        Ok(msg.id)
+        match result {
+            Ok(id) => {
+                conn.execute_batch("COMMIT;").map_err(db_err)?;
+                Ok(id)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 
     fn list_session_messages(

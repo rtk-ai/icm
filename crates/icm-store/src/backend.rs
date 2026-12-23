@@ -20,7 +20,7 @@ use icm_core::{
 
 use crate::common::{
     CodeArea, ConsolidationJob, HookEvent, HookEventInsert, HookStatsRow, PendingRow,
-    TopicMergeStats,
+    TopicMergeStats, TranscriptPruneStats,
 };
 
 #[cfg(feature = "backend-sqlite")]
@@ -251,6 +251,22 @@ impl Store {
             _ => Err(IcmError::Config(
                 "rebuild_search_indexes is only supported on the SQLite backend".into(),
             )),
+        }
+    }
+
+    /// Delete transcript messages older than `days` days, remove orphaned
+    /// sessions, rebuild `messages_fts`, and run `VACUUM` (SQLite backend
+    /// only). Remote backends return [`IcmError::Unsupported`].
+    pub fn prune_transcripts_older_than(
+        &self,
+        days: u32,
+        dry_run: bool,
+    ) -> IcmResult<TranscriptPruneStats> {
+        match self {
+            #[cfg(feature = "backend-sqlite")]
+            Store::Sqlite(s) => s.prune_older_than(days, dry_run),
+            #[allow(unreachable_patterns)]
+            _ => Err(IcmError::Unsupported("transcript prune".into())),
         }
     }
 

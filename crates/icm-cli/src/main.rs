@@ -1509,6 +1509,17 @@ enum TranscriptCommands {
         /// Session id
         session: String,
     },
+
+    /// Delete messages older than N days, remove empty sessions, rebuild FTS, and VACUUM
+    Prune {
+        /// Delete messages older than this many days
+        #[arg(long)]
+        older_than: u32,
+
+        /// Show how many messages and sessions would be deleted without modifying the store
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2943,6 +2954,10 @@ fn main() -> Result<()> {
             }
             TranscriptCommands::Stats => cmd_transcript_stats(&store),
             TranscriptCommands::Forget { session } => cmd_transcript_forget(&store, &session),
+            TranscriptCommands::Prune {
+                older_than,
+                dry_run,
+            } => cmd_transcript_prune(&store, older_than, dry_run),
         },
         Commands::Sessions { command } => match command {
             SessionsCommands::Search {
@@ -4712,6 +4727,24 @@ fn cmd_transcript_forget(store: &Store, session: &str) -> Result<()> {
     use icm_core::TranscriptStore;
     store.forget_session(session)?;
     println!("Deleted session {session}");
+    Ok(())
+}
+
+fn cmd_transcript_prune(store: &Store, older_than: u32, dry_run: bool) -> Result<()> {
+    let stats = store.prune_transcripts_older_than(older_than, dry_run)?;
+    if dry_run {
+        println!(
+            "Would delete {} message(s) and {} session(s) older than {} day(s)",
+            stats.messages_deleted, stats.sessions_deleted, older_than
+        );
+    } else if stats.messages_deleted == 0 && stats.sessions_deleted == 0 {
+        println!("Nothing to prune older than {older_than} day(s)");
+    } else {
+        println!(
+            "Pruned {} message(s) and {} session(s) older than {} day(s) (FTS rebuilt, VACUUM complete)",
+            stats.messages_deleted, stats.sessions_deleted, older_than
+        );
+    }
     Ok(())
 }
 

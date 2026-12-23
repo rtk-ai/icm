@@ -1922,7 +1922,8 @@ fn tool_recall_v2(
     if outcome.hits.is_empty() {
         return ToolResult::text(no_memories(format));
     }
-    if format == OutputFormat::Json {
+    let skipped = outcome.skipped_for_budget;
+    let body = if format == OutputFormat::Json {
         // Beside the normalized `score`, what each arm measured (#521): a
         // caller can tell "relevant" from "the best of what came back".
         let records: Vec<Value> = outcome
@@ -1930,14 +1931,23 @@ fn tool_recall_v2(
             .iter()
             .map(|h| with_raw(memory_json(&h.memory, shown(h.score), None), &h.raw))
             .collect();
-        return ToolResult::text(Value::Array(records).to_string());
+        Value::Array(records).to_string()
+    } else {
+        let scored: Vec<(Memory, f32)> = outcome
+            .hits
+            .into_iter()
+            .map(|h| (h.memory, shown(h.score)))
+            .collect();
+        render_memories(&scored, compact, format)
+    };
+    let mut result = ToolResult::text(body);
+    // A recall cut by the budget otherwise looks complete (#575). A block of
+    // its own: the first one stays a bare JSON array for callers that parse it.
+    if skipped > 0 {
+        let notice = format!("Matching memories left out by max_tokens: {skipped}.");
+        result.content.extend(ToolResult::text(notice).content);
     }
-    let scored: Vec<(Memory, f32)> = outcome
-        .hits
-        .into_iter()
-        .map(|h| (h.memory, shown(h.score)))
-        .collect();
-    ToolResult::text(render_memories(&scored, compact, format))
+    result
 }
 
 /// `record` with what each search arm measured (#521), when it did.
@@ -6112,6 +6122,46 @@ description = "A test project"
         );
         assert!(!res.is_error);
         assert_eq!(res.content[0].text, MSG_NO_MEMORIES);
+    }
+
+    /// #575: a recall cut by its budget looked exactly like a complete one.
+    /// The signal is a block of its own, so the records stay parseable.
+    #[test]
+    fn test_recall_max_tokens_says_when_the_budget_left_matches_out() {
+        if std::env::var_os("ICM_RECALL_ENGINE").is_some() {
+            return;
+        }
+        let store = test_store();
+        seed_probe_memories(&store, "t", "budget probe entry", 60);
+        let recall = |format: &str, budget: u32| {
+            call_tool(
+                &store,
+                None,
+                "icm_memory_recall",
+                &json!({"query": "budget probe entry", "project": "",
+                        "format": format, "max_tokens": budget}),
+                false,
+            )
+        };
+
+        for format in ["text", "json"] {
+            let cut = recall(format, 500);
+            assert!(!cut.is_error, "{}", cut.content[0].text);
+            assert_eq!(cut.content.len(), 2, "{format}: no signal");
+            let shown = cut.content[0].text.matches("budget probe entry").count();
+            assert_eq!(
+                cut.content[1].text,
+                format!("Matching memories left out by max_tokens: {}.", 60 - shown),
+                "{format}"
+            );
+            if format == "json" {
+                assert_eq!(parsed(&cut).len(), shown);
+            }
+
+            // Nothing left out: the reply is what it was.
+            let complete = recall(format, 32000);
+            assert_eq!(complete.content.len(), 1, "{format}");
+        }
     }
 
     /// Recalled memories get their access count bumped on the v2 path too.

@@ -10769,7 +10769,7 @@ fn is_standalone_fact_line(s: &str) -> bool {
         }
     }
     // Diff headers and git push/remote progress lines.
-    if trimmed.starts_with("diff --git ")
+    !(trimmed.starts_with("diff --git ")
         || trimmed.starts_with("@@ ")
         || trimmed.starts_with("+++ ")
         || trimmed.starts_with("--- ")
@@ -10791,11 +10791,7 @@ fn is_standalone_fact_line(s: &str) -> bool {
         || trimmed.starts_with("To ssh://")
         || trimmed.starts_with("From https://")
         || trimmed.starts_with("From git@")
-        || (trimmed.contains(" -> ") && trimmed.contains(".."))
-    {
-        return false;
-    }
-    true
+        || (trimmed.contains(" -> ") && trimmed.contains("..")))
 }
 
 /// Drain `pending` through the local fastembed extractor — no network or

@@ -115,6 +115,27 @@ pub struct FastEmbedder {
     dims: usize,
 }
 
+/// Format an error together with its `.source()` chain.
+///
+/// `fastembed::Error::ModelRetrieval` only prints `"Failed to retrieve model file '<file>'"`
+/// in its `Display` impl while hiding the underlying `hf_hub` / `ureq` / `io` error behind
+/// `Error::source()` (issue #568). Walking the chain surfaces the real cause (HTTP status,
+/// TLS failure, DNS/proxy error, disk full, etc.). Uses `Display` only so request headers
+/// or auth tokens are not dumped via `Debug`.
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(cause) = current {
+        let cause_str = cause.to_string();
+        if !cause_str.is_empty() && !out.ends_with(&cause_str) {
+            out.push_str(": ");
+            out.push_str(&cause_str);
+        }
+        current = cause.source();
+    }
+    out
+}
+
 /// Default model: multilingual-e5-large (1024d). Unlike -small/-base,
 /// fastembed's `model_code` for the large variant is the Qdrant ONNX
 /// conversion, not an `intfloat/...` path — confirmed via
@@ -245,7 +266,9 @@ impl FastEmbedder {
                     .with_show_download_progress(true)
                     .with_cache_dir(cache),
             )
-            .map_err(|e| IcmError::Embedding(format!("failed to init model: {e}")))?;
+            .map_err(|e| {
+                IcmError::Embedding(format!("failed to init model: {}", format_error_chain(&e)))
+            })?;
             *guard = Some(model);
         }
         f(guard.as_mut().unwrap())
@@ -495,5 +518,73 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("ORT_DYLIB_PATH", v) },
             None => unsafe { std::env::remove_var("ORT_DYLIB_PATH") },
         }
+    }
+
+    #[test]
+    fn format_error_chain_preserves_hidden_source_chain() {
+        #[derive(Debug)]
+        struct Chained {
+            msg: &'static str,
+            source: Option<Box<dyn std::error::Error>>,
+        }
+        impl std::fmt::Display for Chained {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for Chained {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+
+        // Single error without source.
+        let leaf = Chained {
+            msg: "connection reset",
+            source: None,
+        };
+        assert_eq!(format_error_chain(&leaf), "connection reset");
+
+        // Mirrors fastembed::Error::ModelRetrieval hiding hf_hub -> ureq cause.
+        let nested = Chained {
+            msg: "Failed to retrieve model file 'model.onnx'",
+            source: Some(Box::new(Chained {
+                msg: "request error",
+                source: Some(Box::new(Chained {
+                    msg: "dns lookup failed",
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&nested),
+            "Failed to retrieve model file 'model.onnx': request error: dns lookup failed"
+        );
+
+        // Skips duplicate suffix when Display already embeds its source.
+        let already_embedded = Chained {
+            msg: "I/O error: disk full",
+            source: Some(Box::new(Chained {
+                msg: "disk full",
+                source: None,
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&already_embedded),
+            "I/O error: disk full"
+        );
+
+        // Skips empty source messages.
+        let empty_source = Chained {
+            msg: "outer",
+            source: Some(Box::new(Chained {
+                msg: "",
+                source: Some(Box::new(Chained {
+                    msg: "inner",
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(format_error_chain(&empty_source), "outer: inner");
     }
 }

@@ -37,7 +37,9 @@ mod tls;
 #[cfg(feature = "embeddings-dynamic")]
 mod ort_runtime;
 mod recall_format;
+mod setup;
 mod summarizer;
+mod telemetry;
 #[cfg(feature = "tui")]
 mod tui;
 mod uninstall;
@@ -530,6 +532,10 @@ enum Commands {
         /// (`extract_every`, `min_score`, `store_raw=false`).
         #[arg(long)]
         with_codex_post_hook: bool,
+
+        /// Skip interactive guided setup prompts (auto-update and telemetry).
+        #[arg(long)]
+        no_prompt: bool,
     },
 
     /// Diagnose ICM integration: hook binary paths + SQLite database integrity
@@ -884,6 +890,12 @@ enum Commands {
 
     /// Show current configuration
     Config,
+
+    /// Manage anonymous telemetry preferences (opt-in only; no data sent)
+    Telemetry {
+        #[command(subcommand)]
+        action: telemetry::TelemetryAction,
+    },
 
     /// Upgrade icm to the latest release (with SHA256 verification)
     Upgrade {
@@ -2638,6 +2650,9 @@ fn main() -> Result<()> {
     // data dir non-empty even though the run reported success. Dispatch
     // it before `open_store` runs.
     let command = cli.command;
+    if let Commands::Telemetry { action } = command {
+        return telemetry::run(action, &cfg.telemetry);
+    }
     if let Commands::Uninstall(opts) = command {
         let code = uninstall::run(opts)?;
         std::process::exit(code);
@@ -3187,11 +3202,14 @@ fn main() -> Result<()> {
             force,
             per_project,
             with_codex_post_hook,
+            no_prompt,
         } => cmd_init(
             mode,
             force,
             per_project,
             with_codex_post_hook,
+            no_prompt,
+            &cfg,
             &db_path,
             init_db.as_deref(),
             init_no_embeddings,
@@ -3315,6 +3333,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Config => cmd_config(cli_db, &cfg),
+        Commands::Telemetry { .. } => unreachable!("dispatched before open_store"),
         Commands::Upgrade {
             apply,
             check,
@@ -7013,6 +7032,8 @@ fn cmd_init(
     force: bool,
     per_project: bool,
     with_codex_post_hook: bool,
+    no_prompt: bool,
+    cfg: &config::Config,
     db_path: &Path,
     cli_db: Option<&Path>,
     no_embeddings: bool,
@@ -8224,6 +8245,9 @@ description: ICM persistent memory — /{name}
             println!("[config] {note}");
         }
     }
+
+    // Interactive guided setup (skipped automatically for non-TTY, CI, or --no-prompt).
+    setup::run_guided_setup(cfg, no_prompt)?;
 
     println!();
     println!("  binary:   {icm_bin_str}");

@@ -7934,14 +7934,23 @@ description: ICM persistent memory — /{name}
             )?;
             println!("[hook] Codex CLI SessionStart (wake-up pack): {status}");
 
-            let status = inject_codex_hook(
+            // Codex CLI rejects `PreToolUse` `permissionDecision: "allow"`
+            // without `updatedInput` (issue #569), so omit the auto-allow
+            // hook and leave Codex's native approval/sandbox policy
+            // authoritative. Remove any legacy entry left by older builds.
+            if remove_codex_hook(
                 &codex_hooks_path,
                 "PreToolUse",
-                &format!("{} hook pre", icm_bin_str),
-                Some("Bash"),
                 &["icm-pretool", "icm hook pre"],
-            )?;
-            println!("[hook] Codex CLI PreToolUse (auto-allow): {status}");
+            )? {
+                println!(
+                    "[hook] Codex CLI PreToolUse (auto-allow): removed (unsupported by Codex CLI — see issue #569)"
+                );
+            } else {
+                println!(
+                    "[hook] Codex CLI PreToolUse (auto-allow): skipped (unsupported by Codex CLI; native approval policy kept — see issue #569)"
+                );
+            }
 
             // Codex CLI PostToolUse is opt-in (issue #288): Codex
             // fires this on every shell command, so the default
@@ -9656,6 +9665,73 @@ fn inject_codex_hook(
         .with_context(|| format!("cannot write {}", hooks_path.display()))?;
 
     Ok("configured".into())
+}
+
+/// Remove ICM hook entries matching `detect_patterns` from a Codex CLI
+/// `hooks.json` event array.
+///
+/// Preserves non-ICM sibling hooks (both in the same matcher group and in
+/// separate entries) and prunes empty matcher groups and empty event arrays.
+/// Returns `Ok(true)` if the file was modified.
+fn remove_codex_hook(
+    hooks_path: &Path,
+    event_name: &str,
+    detect_patterns: &[&str],
+) -> Result<bool> {
+    if !hooks_path.exists() {
+        return Ok(false);
+    }
+
+    let mut config: Value = parse_json_config(hooks_path)?;
+    let Some(hooks_obj) = config
+        .as_object_mut()
+        .and_then(|o| o.get_mut("hooks"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+
+    let Some(event_arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+
+    let mut removed = false;
+    event_arr.retain_mut(|entry| {
+        let Some(inner_hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = inner_hooks.len();
+        inner_hooks.retain(|h| {
+            let matches = h
+                .get("command")
+                .and_then(|c| c.as_str())
+                .map(|c| {
+                    detect_patterns
+                        .iter()
+                        .any(|p| cmd_matches_icm_pattern(c, p))
+                })
+                .unwrap_or(false);
+            !matches
+        });
+        if inner_hooks.len() < before {
+            removed = true;
+        }
+        !inner_hooks.is_empty()
+    });
+
+    if !removed {
+        return Ok(false);
+    }
+
+    if event_arr.is_empty() {
+        hooks_obj.remove(event_name);
+    }
+
+    let output = serde_json::to_string_pretty(&config)?;
+    std::fs::write(hooks_path, output)
+        .with_context(|| format!("cannot write {}", hooks_path.display()))?;
+
+    Ok(true)
 }
 
 /// Install a skill/rule file if it doesn't exist yet.
@@ -15722,6 +15798,114 @@ mod inject_codex_mcp_server_tests {
         std::fs::write(&path, "model = \n").unwrap();
         let err = inject_codex_mcp_server(&path, "icm", "icm").unwrap_err();
         assert!(err.to_string().contains("invalid TOML"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod codex_hook_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn remove_codex_hook_missing_file_is_noop() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        assert!(!remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remove_codex_hook_strips_legacy_pre_hook_and_prunes_empty_event() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook start" }] }],
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook pre" }] }],
+                "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/icm hook prompt" }] }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["hooks"].get("PreToolUse").is_none());
+        assert_eq!(after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+            1
+        );
+
+        // Second run is a no-op.
+        assert!(!remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+    }
+
+    #[test]
+    fn remove_codex_hook_preserves_third_party_sibling_hooks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "C:/Users/p/.local/bin/icm.exe hook pre" },
+                            { "type": "command", "command": "/usr/local/bin/other-guard" }
+                        ]
+                    },
+                    {
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/icm-pretool" }
+                        ]
+                    },
+                    {
+                        "matcher": "Read",
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/read-audit" }
+                        ]
+                    }
+                ]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let pre = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            pre[0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/other-guard")
+        );
+        assert_eq!(
+            pre[1]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/read-audit")
+        );
+    }
+
+    #[test]
+    fn remove_codex_hook_handles_quoted_windows_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hooks.json");
+        let raw = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "\"C:/Program Files/icm/icm.exe\" hook pre" }]
+                }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        assert!(remove_codex_hook(&path, "PreToolUse", &["icm-pretool", "icm hook pre"]).unwrap());
+
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["hooks"].get("PreToolUse").is_none());
     }
 }
 

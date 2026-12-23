@@ -309,8 +309,44 @@ pub fn recall_v2(
 /// array (every field but the embedding), plus an allowance for the score
 /// a renderer adds.
 fn full_record_cost(memory: &Memory, _score: f32, _raw: &icm_core::RawRelevance) -> usize {
-    let mut record = memory.clone();
-    record.embedding = None;
+    /// Borrowed view of [`Memory`] omitting `embedding` so cost estimation
+    /// does not clone the memory (or its embedding vector).
+    /// Keep field names and order in sync with `icm_core::Memory`.
+    #[derive(serde::Serialize)]
+    struct MemoryRef<'a> {
+        id: &'a str,
+        created_at: &'a DateTime<Utc>,
+        updated_at: &'a DateTime<Utc>,
+        last_accessed: &'a DateTime<Utc>,
+        access_count: u32,
+        weight: f32,
+        topic: &'a str,
+        summary: &'a str,
+        raw_excerpt: Option<&'a str>,
+        keywords: &'a [String],
+        importance: icm_core::Importance,
+        source: &'a icm_core::MemorySource,
+        related_ids: &'a [String],
+        scope: icm_core::Scope,
+    }
+
+    let record = MemoryRef {
+        id: &memory.id,
+        created_at: &memory.created_at,
+        updated_at: &memory.updated_at,
+        last_accessed: &memory.last_accessed,
+        access_count: memory.access_count,
+        weight: memory.weight,
+        topic: &memory.topic,
+        summary: &memory.summary,
+        raw_excerpt: memory.raw_excerpt.as_deref(),
+        keywords: &memory.keywords,
+        importance: memory.importance,
+        source: &memory.source,
+        related_ids: &memory.related_ids,
+        scope: memory.scope,
+    };
+
     let tokens = match serde_json::to_string_pretty(std::slice::from_ref(&record)) {
         Ok(json) => estimate_tokens(&json),
         // Not reachable for a `Memory`; make the item too large to fit

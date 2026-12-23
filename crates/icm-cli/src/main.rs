@@ -10704,6 +10704,100 @@ impl WorkerLock {
     }
 }
 
+/// Return `true` if `s` looks like a standalone sentence rather than a
+/// tool-output fragment (git push/progress lines, line-numbered code or diff
+/// snippets, raw JSON key-value lines, bare markdown headings, or shell
+/// prompts). Used by the `extract-pending` fastembed fallback so degraded
+/// runs do not pollute the store with unformatted noise (#572).
+fn is_standalone_fact_line(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.chars().count() < 20 || trimmed.split_whitespace().count() < 4 {
+        return false;
+    }
+    if !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    // Bare markdown headings, list items, blockquotes, tables, code fences,
+    // shell prompts, and raw JSON containers.
+    if trimmed.starts_with('#')
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("$ ")
+        || trimmed.starts_with("% ")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('}')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with(']')
+    {
+        return false;
+    }
+    // Lowercase start is almost always a mid-sentence fragment.
+    if let Some(first) = trimmed.chars().next()
+        && first.is_alphabetic()
+        && first.is_lowercase()
+    {
+        return false;
+    }
+    // Raw JSON key-value lines: `"key": value`.
+    if let Some(after_open) = trimmed.strip_prefix('"')
+        && let Some(close) = after_open.find('"')
+        && after_open[close + 1..].trim_start().starts_with(':')
+    {
+        return false;
+    }
+    // Line-numbered code / grep / Read-tool output: `42: ...`, `42| ...`,
+    // `42\t...`, `42→...` (allows prose starting with a year or version).
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(':')
+            || rest.starts_with('|')
+            || rest.starts_with('\t')
+            || rest.starts_with('→')
+            || rest.starts_with(" |")
+            || rest.starts_with(" :")
+        {
+            return false;
+        }
+        // Git commit range push line: `abc1234..def5678 main -> main`.
+        if trimmed.contains("..") && trimmed.contains(" -> ") {
+            return false;
+        }
+    }
+    // Diff headers and git push/remote progress lines.
+    if trimmed.starts_with("diff --git ")
+        || trimmed.starts_with("@@ ")
+        || trimmed.starts_with("+++ ")
+        || trimmed.starts_with("--- ")
+        || trimmed.starts_with("index ")
+        || trimmed.starts_with("remote:")
+        || trimmed.starts_with("Enumerating objects:")
+        || trimmed.starts_with("Counting objects:")
+        || trimmed.starts_with("Compressing objects:")
+        || trimmed.starts_with("Writing objects:")
+        || trimmed.starts_with("Resolving deltas:")
+        || trimmed.starts_with("Unpacking objects:")
+        || trimmed.starts_with("Everything up-to-date")
+        || trimmed.starts_with("To github.com:")
+        || trimmed.starts_with("To gitlab.com:")
+        || trimmed.starts_with("To bitbucket.org:")
+        || trimmed.starts_with("To https://")
+        || trimmed.starts_with("To http://")
+        || trimmed.starts_with("To git@")
+        || trimmed.starts_with("To ssh://")
+        || trimmed.starts_with("From https://")
+        || trimmed.starts_with("From git@")
+        || (trimmed.contains(" -> ") && trimmed.contains(".."))
+    {
+        return false;
+    }
+    true
+}
+
 /// Drain `pending` through the local fastembed extractor — no network or
 /// LLM CLI needed, so this is the fallback used both when no LLM provider
 /// is configured/available and when a configured one fails at runtime.
@@ -10716,24 +10810,54 @@ fn extract_pending_drain_fastembed(
 ) -> Result<(usize, usize)> {
     let ids: Vec<String> = pending.iter().map(|row| row.borrow().0.clone()).collect();
     let mut stored = 0usize;
+    let mut dropped_lines = 0usize;
     for row in pending {
         // A whole conversation excerpt is not what the keyword extractor
         // scores: it would keep tool noise. The excerpt is dropped.
         if is_conversation_row(row.borrow()) {
             continue;
         }
-        let (_, project, _, raw, _) = row.borrow();
-        match extract::extract_and_store_with_embedder(
-            store,
-            raw,
-            project,
-            false,
-            icm_core::Importance::Medium,
-            embedder,
-        ) {
-            Ok(n) => stored += n,
-            Err(e) => eprintln!("[extract-pending] fastembed row failed: {e}"),
+        let (row_id, project, tool_name, raw, captured_at_str) = row.borrow();
+        let captured_at = chrono::DateTime::parse_from_rfc3339(captured_at_str)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc));
+        let candidates = extract::extract_candidate_facts(raw, project, embedder);
+        for cand in candidates {
+            if !is_standalone_fact_line(&cand.content) {
+                dropped_lines += 1;
+                continue;
+            }
+            let importance = extract::cap_importance(cand.importance, Importance::Medium);
+            let mut mem = Memory::new(cand.topic, cand.content, importance);
+            if let Some(kw) = cand.keyword {
+                mem.keywords.push(kw);
+            }
+            if let Some(at) = captured_at {
+                mem.created_at = at;
+                mem.updated_at = at;
+                mem.last_accessed = at;
+            }
+            mem.source = icm_core::MemorySource::Extracted {
+                tool: tool_name.clone(),
+                project: project.clone(),
+                pending_ids: vec![row_id.clone()],
+            };
+            if let Some(emb) = embedder
+                && let Ok(vec) = emb.embed(&mem.embed_text())
+            {
+                mem.embedding = Some(vec);
+            }
+            if let Err(e) = store.store(mem) {
+                eprintln!("[extract-pending] fastembed row failed: {e}");
+            } else {
+                stored += 1;
+            }
         }
+    }
+    if dropped_lines > 0 {
+        eprintln!(
+            "[extract-pending] fastembed fallback dropped {dropped_lines} non-sentence fragment(s)"
+        );
     }
     let deleted = store.delete_pending_extractions(&ids)?;
     Ok((stored, deleted))
@@ -11066,6 +11190,7 @@ fn drain_pending_groups(
             mem.source = icm_core::MemorySource::Extracted {
                 tool: tools.clone(),
                 project: project.clone(),
+                pending_ids: ids.clone(),
             };
             // Same bug class as #394: this LLM-backed extraction path is a
             // sibling of extract_and_store_with_embedder and had the same gap
@@ -22074,11 +22199,90 @@ mod conversation_queue_tests {
         assert_eq!(m.created_at.to_rfc3339(), "2026-09-02T08:30:00+00:00");
         assert_eq!(m.last_accessed, m.created_at);
         match &m.source {
-            icm_core::MemorySource::Extracted { tool, project } => {
+            icm_core::MemorySource::Extracted {
+                tool,
+                project,
+                pending_ids,
+            } => {
                 assert_eq!(tool, "Bash,Read");
                 assert_eq!(project, "billing");
+                assert_eq!(pending_ids, &vec!["1", "2", "3"]);
             }
             other => panic!("expected an extracted source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fastembed_fallback_labels_source_with_pending_id_and_filters_junk() {
+        let store = Store::in_memory().unwrap();
+        let raw = concat!(
+            "To github.com:rtk-ai/icm.git\n",
+            "   abc1234..def5678  main -> main\n",
+            "remote: Resolving deltas: 100% (4/4), done.\n",
+            "42: let timeout_ms = 5000;\n",
+            "12→pub fn run_server(port: u16) -> Result<()> {\n",
+            "\"timeout_secs\": 30,\n",
+            "### Deployment notes for staging\n",
+            "The billing service defaults to port 8080 and requires PostgreSQL 16.\n",
+        );
+        store
+            .enqueue_pending_extraction("billing", "Bash", raw)
+            .unwrap();
+        let pending = store.list_pending_extractions(10).unwrap();
+        let expected_id = pending[0].0.clone();
+
+        let (stored, deleted) = extract_pending_drain_fastembed(&store, None, &pending).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(stored, 1);
+
+        let memories = store.get_by_topic("context-billing").unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(
+            memories[0].summary,
+            "The billing service defaults to port 8080 and requires PostgreSQL 16."
+        );
+        match &memories[0].source {
+            icm_core::MemorySource::Extracted {
+                tool,
+                project,
+                pending_ids,
+            } => {
+                assert_eq!(tool, "Bash");
+                assert_eq!(project, "billing");
+                assert_eq!(pending_ids, &vec![expected_id]);
+            }
+            other => panic!("expected an extracted source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn standalone_fact_line_rejects_tool_output_fragments() {
+        for bad in [
+            "To github.com:rtk-ai/icm.git",
+            "To https://github.com/rtk-ai/icm.git",
+            "   abc1234..def5678  main -> main",
+            "remote: Counting objects: 12, done.",
+            "Everything up-to-date",
+            "diff --git a/src/main.rs b/src/main.rs",
+            "@@ -10,4 +10,6 @@ fn main()",
+            "42: fn process_request(req: Request)",
+            "123 | pub struct Config { port: u16 }",
+            "12→use std::collections::HashMap;",
+            "\"source_type\": \"manual\",",
+            "{\"id\": \"abc\", \"ok\": true}",
+            "## Section Heading About Architecture",
+            "$ cargo test --workspace --offline",
+            "started mid sentence without capital letter.",
+        ] {
+            assert!(!is_standalone_fact_line(bad), "should reject: {bad}");
+        }
+        for good in [
+            "The billing service defaults to port 8080 and requires PostgreSQL 16.",
+            "0.10.42 shipped with the deduplication fix for duplicate memories.",
+            "2026 saw the migration from libsql to SQLite WAL mode.",
+            "Note: the migration runs automatically on first startup.",
+        ] {
+            assert!(is_standalone_fact_line(good), "should accept: {good}");
         }
     }
 

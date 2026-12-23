@@ -100,26 +100,34 @@ fn spawn_server(db_path: &std::path::Path, extra: &[&str]) -> ServerGuard {
     ServerGuard { child, addr }
 }
 
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
 fn probe_health(addr: &str) -> bool {
-    ureq::get(&format!("http://{addr}/health"))
-        .timeout(Duration::from_millis(500))
+    agent(Duration::from_millis(500))
+        .get(&format!("http://{addr}/health"))
         .call()
         .ok()
-        .map(|r| r.status() == 200)
+        .map(|r| r.status().as_u16() == 200)
         .unwrap_or(false)
 }
 
-fn post_json(addr: &str, path: &str, body: &str) -> ureq::Response {
-    ureq::post(&format!("http://{addr}{path}"))
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .send_string(body)
+fn post_json(addr: &str, path: &str, body: &str) -> ureq::http::Response<ureq::Body> {
+    agent(Duration::from_secs(5))
+        .post(&format!("http://{addr}{path}"))
+        .header("content-type", "application/json")
+        .send(body)
         .expect("POST")
 }
 
-fn get(addr: &str, path: &str) -> ureq::Response {
-    ureq::get(&format!("http://{addr}{path}"))
-        .timeout(Duration::from_secs(5))
+fn get(addr: &str, path: &str) -> ureq::http::Response<ureq::Body> {
+    agent(Duration::from_secs(5))
+        .get(&format!("http://{addr}{path}"))
         .call()
         .expect("GET")
 }
@@ -136,26 +144,31 @@ fn store_then_recall_returns_toon_row() {
     let server = spawn_server(&db, &[]);
 
     // 1. Store
-    let store_resp = post_json(
+    let mut store_resp = post_json(
         &server.addr,
         "/store",
         r#"{"topic":"t","content":"hello world","keywords":"x"}"#,
     );
-    assert_eq!(store_resp.status(), 200);
-    let ct = store_resp.header("content-type").unwrap_or("").to_string();
+    assert_eq!(store_resp.status().as_u16(), 200);
+    let ct = store_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     assert!(ct.starts_with("text/plain"), "toon CT, got: {ct}");
-    let body = store_resp.into_string().unwrap();
+    let body = store_resp.body_mut().read_to_string().unwrap();
     assert!(body.starts_with("memories[1]{"), "toon header: {body}");
     assert!(body.contains("hello world"), "stored summary: {body}");
 
     // 2. Recall — must find the stored memory.
-    let recall_resp = post_json(
+    let mut recall_resp = post_json(
         &server.addr,
         "/recall",
         r#"{"query":"hello","topic":"t","limit":5}"#,
     );
-    assert_eq!(recall_resp.status(), 200);
-    let body = recall_resp.into_string().unwrap();
+    assert_eq!(recall_resp.status().as_u16(), 200);
+    let body = recall_resp.body_mut().read_to_string().unwrap();
     assert!(
         body.starts_with("memories[") && body.contains("hello world"),
         "recall toon body: {body}"
@@ -173,16 +186,21 @@ fn recall_format_json_query_returns_application_json() {
         r#"{"topic":"t","content":"json variant hit"}"#,
     );
 
-    let resp = post_json(
+    let mut resp = post_json(
         &server.addr,
         "/recall?format=json",
         r#"{"query":"json","topic":"t"}"#,
     );
-    assert_eq!(resp.status(), 200);
-    let ct = resp.header("content-type").unwrap_or("").to_string();
+    assert_eq!(resp.status().as_u16(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     assert!(ct.starts_with("application/json"), "json CT, got: {ct}");
 
-    let body = resp.into_string().unwrap();
+    let body = resp.body_mut().read_to_string().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&body).expect("response is valid json");
     let arr = parsed.as_array().expect("recall json is an array");
     assert!(!arr.is_empty(), "expected at least 1 hit, got: {body}");
@@ -205,17 +223,24 @@ fn stats_and_topics_respect_format_negotiation() {
         r#"{"topic":"beta","content":"second"}"#,
     );
 
-    let s = get(&server.addr, "/stats");
-    let body = s.into_string().unwrap();
+    let mut s = get(&server.addr, "/stats");
+    let body = s.body_mut().read_to_string().unwrap();
     assert!(body.starts_with("stats["), "stats toon: {body}");
 
-    let s = get(&server.addr, "/stats?format=json");
-    assert_eq!(s.header("content-type").unwrap_or(""), "application/json");
-    let parsed: serde_json::Value = serde_json::from_str(&s.into_string().unwrap()).unwrap();
+    let mut s = get(&server.addr, "/stats?format=json");
+    assert_eq!(
+        s.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "application/json"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&s.body_mut().read_to_string().unwrap()).unwrap();
     assert!(parsed["total_memories"].as_i64().unwrap() >= 2);
 
-    let t = get(&server.addr, "/topics");
-    let body = t.into_string().unwrap();
+    let mut t = get(&server.addr, "/topics");
+    let body = t.body_mut().read_to_string().unwrap();
     assert!(body.starts_with("topics["), "topics toon: {body}");
     assert!(body.contains("alpha"));
     assert!(body.contains("beta"));
@@ -230,34 +255,30 @@ fn bearer_token_required_when_configured() {
     assert!(probe_health(&server.addr));
 
     // Without a token, /recall is 401.
-    let resp = ureq::post(&format!("http://{}/recall", server.addr))
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .send_string(r#"{"query":"foo"}"#);
-    match resp {
-        Err(ureq::Error::Status(code, _)) => assert_eq!(code, 401),
-        other => panic!("expected 401, got {other:?}"),
-    }
+    let resp = agent(Duration::from_secs(5))
+        .post(&format!("http://{}/recall", server.addr))
+        .header("content-type", "application/json")
+        .send(r#"{"query":"foo"}"#)
+        .expect("unauthenticated /recall");
+    assert_eq!(resp.status().as_u16(), 401);
 
     // With the wrong token, still 401.
-    let resp = ureq::post(&format!("http://{}/recall", server.addr))
-        .timeout(Duration::from_secs(5))
-        .set("authorization", "Bearer wrong")
-        .set("content-type", "application/json")
-        .send_string(r#"{"query":"foo"}"#);
-    match resp {
-        Err(ureq::Error::Status(code, _)) => assert_eq!(code, 401),
-        other => panic!("expected 401, got {other:?}"),
-    }
+    let resp = agent(Duration::from_secs(5))
+        .post(&format!("http://{}/recall", server.addr))
+        .header("authorization", "Bearer wrong")
+        .header("content-type", "application/json")
+        .send(r#"{"query":"foo"}"#)
+        .expect("wrong-token /recall");
+    assert_eq!(resp.status().as_u16(), 401);
 
     // With the right token, 200.
-    let resp = ureq::post(&format!("http://{}/recall", server.addr))
-        .timeout(Duration::from_secs(5))
-        .set("authorization", "Bearer s3cr3t")
-        .set("content-type", "application/json")
-        .send_string(r#"{"query":"foo","topic":"none"}"#)
+    let resp = agent(Duration::from_secs(5))
+        .post(&format!("http://{}/recall", server.addr))
+        .header("authorization", "Bearer s3cr3t")
+        .header("content-type", "application/json")
+        .send(r#"{"query":"foo","topic":"none"}"#)
         .expect("authenticated /recall");
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status().as_u16(), 200);
 }
 
 #[test]
@@ -266,16 +287,13 @@ fn missing_required_fields_return_400() {
     let server = spawn_server(&db, &[]);
 
     // /store without topic
-    let resp = ureq::post(&format!("http://{}/store", server.addr))
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .send_string(r#"{"content":"x"}"#);
-    match resp {
-        Err(ureq::Error::Status(code, _)) => {
-            assert!(code == 400 || code == 422, "expected 4xx, got {code}");
-        }
-        other => panic!("expected error, got {other:?}"),
-    }
+    let resp = agent(Duration::from_secs(5))
+        .post(&format!("http://{}/store", server.addr))
+        .header("content-type", "application/json")
+        .send(r#"{"content":"x"}"#)
+        .expect("missing topic /store");
+    let code = resp.status().as_u16();
+    assert!(code == 400 || code == 422, "expected 4xx, got {code}");
 }
 
 #[test]
@@ -325,14 +343,14 @@ fn stdio_proxy_forwards_tools_call_to_http_daemon() {
     assert_eq!(response["id"], 1);
     assert!(response.get("result").is_some(), "response: {response}");
 
-    let recall = ureq::post(&format!("http://{}/recall?format=json", server.addr))
-        .timeout(Duration::from_secs(5))
-        .set("authorization", "Bearer proxy-secret")
-        .set("content-type", "application/json")
-        .send_string(r#"{"query":"stdio proxy","topic":"proxy-test"}"#)
+    let mut recall = agent(Duration::from_secs(5))
+        .post(&format!("http://{}/recall?format=json", server.addr))
+        .header("authorization", "Bearer proxy-secret")
+        .header("content-type", "application/json")
+        .send(r#"{"query":"stdio proxy","topic":"proxy-test"}"#)
         .expect("authenticated recall");
     let memories: serde_json::Value =
-        serde_json::from_str(&recall.into_string().unwrap()).expect("recall JSON");
+        serde_json::from_str(&recall.body_mut().read_to_string().unwrap()).expect("recall JSON");
     assert!(
         memories.as_array().is_some_and(|items| items
             .iter()
@@ -361,52 +379,54 @@ fn mcp_endpoint_follows_the_requested_protocol_version() {
             "io.modelcontextprotocol/clientCapabilities": {}
         }}
     });
-    let resp = ureq::post(&endpoint)
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .send_string(&unsupported.to_string());
-    let body = match resp {
-        Err(ureq::Error::Status(400, r)) => r.into_string().unwrap(),
-        other => panic!("expected 400, got {other:?}"),
-    };
+    let mut resp = agent(Duration::from_secs(5))
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .send(unsupported.to_string())
+        .expect("unsupported protocol version");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body = resp.body_mut().read_to_string().unwrap();
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["error"]["code"], -32022, "{body}");
     assert_eq!(body["error"]["data"]["requested"], "1999-01-01");
 
     let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-    let older = ureq::post(&endpoint)
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .set("mcp-protocol-version", "2025-11-25")
-        .send_string(list)
+    let mut older = agent(Duration::from_secs(5))
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-11-25")
+        .send(list)
         .expect("tools/list on 2025-11-25");
-    assert_eq!(older.header("mcp-protocol-version"), Some("2025-11-25"));
-    let older: serde_json::Value = older.into_json().unwrap();
+    assert_eq!(
+        older
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-11-25")
+    );
+    let older: serde_json::Value = older.body_mut().read_json().unwrap();
     assert!(older["result"]["tools"].is_array(), "{older}");
     assert!(older["result"].get("resultType").is_none(), "{older}");
     assert!(older["result"].get("_meta").is_none(), "{older}");
 
-    let latest = post_json(&server.addr, "/mcp", list);
+    let mut latest = post_json(&server.addr, "/mcp", list);
     // Version-less: answered on icm's default, without naming it.
-    assert_eq!(latest.header("mcp-protocol-version"), None);
-    let latest: serde_json::Value = latest.into_json().unwrap();
+    assert_eq!(latest.headers().get("mcp-protocol-version"), None);
+    let latest: serde_json::Value = latest.body_mut().read_json().unwrap();
     assert_eq!(latest["result"]["resultType"], "complete", "{latest}");
 
     let mut mismatch = unsupported.clone();
     mismatch["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
         serde_json::json!("2026-07-28");
-    let resp = ureq::post(&endpoint)
-        .timeout(Duration::from_secs(5))
-        .set("content-type", "application/json")
-        .set("mcp-protocol-version", "2025-11-25")
-        .send_string(&mismatch.to_string());
-    match resp {
-        Err(ureq::Error::Status(400, r)) => {
-            let body: serde_json::Value = r.into_json().unwrap();
-            assert_eq!(body["error"]["code"], -32020, "{body}");
-        }
-        other => panic!("expected 400 on a header mismatch, got {other:?}"),
-    }
+    let mut resp = agent(Duration::from_secs(5))
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-11-25")
+        .send(mismatch.to_string())
+        .expect("header mismatch");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: serde_json::Value = resp.body_mut().read_json().unwrap();
+    assert_eq!(body["error"]["code"], -32020, "{body}");
 
     let mut proxy = Command::new(ICM)
         .arg("--no-embeddings")

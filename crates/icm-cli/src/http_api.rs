@@ -404,7 +404,8 @@ pub async fn run_http_server(
                 "[icm http] listening on https://{local} (certificate {})",
                 tls.cert.display()
             );
-            let mut server = axum_server::from_tcp_rustls(listener, config);
+            let mut server = axum_server::from_tcp_rustls(listener, config)
+                .map_err(|e| anyhow::anyhow!("failed to bind https listener on {local}: {e}"))?;
             limit_headers(server.http_builder(), opts.header_timeout);
             server
                 .serve(app.into_make_service())
@@ -413,7 +414,8 @@ pub async fn run_http_server(
         }
         None => {
             eprintln!("[icm http] listening on http://{local}");
-            let mut server = axum_server::from_tcp(listener);
+            let mut server = axum_server::from_tcp(listener)
+                .map_err(|e| anyhow::anyhow!("failed to bind http listener on {local}: {e}"))?;
             limit_headers(server.http_builder(), opts.header_timeout);
             server
                 .serve(app.into_make_service())
@@ -439,6 +441,9 @@ fn limit_headers(
 /// The certificate of `[http.tls]`, for rustls on ring.
 async fn load_tls(tls: &crate::tls::TlsFiles) -> Result<axum_server::tls_rustls::RustlsConfig> {
     // Another part of the process may have installed a provider already.
+    // `ring` is kept as the crypto provider for `[http.tls]` (see Cargo.toml);
+    // rustls 0.23.49 deprecated `ring::default_provider` in favor of aws-lc-rs.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert, &tls.key)
         .await
@@ -708,36 +713,38 @@ fn sends_in_clear(endpoint: &str) -> bool {
 }
 
 fn post_mcp_json_rpc(endpoint: &str, token: Option<&str>, body: &str) -> Result<Option<String>> {
-    let mut req = ureq::post(endpoint).set("content-type", "application/json");
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut req = agent
+        .post(endpoint)
+        .header("content-type", "application/json");
     if let Some(token) = token {
-        req = req.set("authorization", &format!("Bearer {token}"));
+        req = req.header("authorization", &format!("Bearer {token}"));
     }
 
-    match req.send_string(body) {
-        Ok(resp) => {
-            if resp.status() == StatusCode::NO_CONTENT.as_u16() {
-                return Ok(None);
-            }
-            let body = resp.into_string()?;
-            if body.trim().is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(body))
-            }
+    let mut resp = req.send(body)?;
+    let code = resp.status().as_u16();
+    if code == StatusCode::NO_CONTENT.as_u16() {
+        return Ok(None);
+    }
+    let text = resp.body_mut().read_to_string()?;
+    if code >= 400 {
+        // A JSON-RPC error sent with a 4xx (an unsupported protocol
+        // version) is the answer itself: pass it on to the client.
+        let is_rpc_error = serde_json::from_str::<Value>(&text)
+            .ok()
+            .is_some_and(|v| v.get("jsonrpc").is_some() && v.get("error").is_some());
+        if is_rpc_error {
+            return Ok(Some(text));
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
-            // A JSON-RPC error sent with a 4xx (an unsupported protocol
-            // version) is the answer itself: pass it on to the client.
-            let is_rpc_error = serde_json::from_str::<Value>(&text)
-                .ok()
-                .is_some_and(|v| v.get("jsonrpc").is_some() && v.get("error").is_some());
-            if is_rpc_error {
-                return Ok(Some(text));
-            }
-            anyhow::bail!("HTTP {code} from ICM daemon: {}", text.trim());
-        }
-        Err(e) => Err(e.into()),
+        anyhow::bail!("HTTP {code} from ICM daemon: {}", text.trim());
+    }
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
     }
 }
 

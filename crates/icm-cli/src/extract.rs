@@ -289,20 +289,25 @@ pub fn recall_memories_from_server(
         "limit": limit,
         "read_only": true,
     });
-    let mut request = ureq::post(&endpoint).timeout(timeout);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
+    let mut request = agent.post(&endpoint);
     if let Some(token) = token {
-        request = request.set("authorization", &format!("Bearer {token}"));
+        request = request.header("authorization", &format!("Bearer {token}"));
     }
     // Each failure falls back to local recall; log it so a down server or a
     // rejected token has a visible cause.
-    let response = request
+    let mut response = request
         .send_json(body)
         .inspect_err(
             |e| tracing::warn!(error = %e, "recall server request failed; local recall used"),
         )
         .ok()?;
     let text = response
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .inspect_err(
             |e| tracing::warn!(error = %e, "recall server reply unreadable; local recall used"),
         )

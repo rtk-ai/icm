@@ -61,6 +61,22 @@ pub struct Config {
     pub cloud: CloudConfig,
     pub archive: ArchiveConfig,
     pub update: UpdateConfig,
+    pub telemetry: TelemetryConfig,
+}
+
+/// Anonymous telemetry settings.
+///
+/// Off by default: unless the user explicitly opts in here (and
+/// `ICM_TELEMETRY_DISABLED` is not set), telemetry remains disabled.
+/// This section is read from the user's config file only, never from a
+/// project's `.icm/`, so a repository cannot switch it on.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Whether anonymous telemetry is enabled (`false` by default).
+    pub enabled: bool,
+    /// `None` = never prompted, `Some(false)` = opted out, `Some(true)` = opted in.
+    pub consent_given: Option<bool>,
 }
 
 /// Automatic update settings.
@@ -716,6 +732,154 @@ fn config_path() -> Option<PathBuf> {
     resolved_config_path().map(|(p, _)| p)
 }
 
+/// Public crate handle for the resolved user config file path.
+pub(crate) fn user_config_path() -> Option<PathBuf> {
+    config_path()
+}
+
+/// Safely and atomically set a single `key = toml_value` inside `[section]`
+/// of the user's `config.toml`, preserving existing sections and comments.
+pub(crate) fn set_user_config_value(section: &str, key: &str, toml_value: &str) -> Result<PathBuf> {
+    let path = config_path().context("no config path resolved")?;
+    set_config_value_at(&path, section, key, toml_value)?;
+    Ok(path)
+}
+
+/// Set `key = toml_value` inside `[section]` of `path`, preserving existing
+/// sections and comments, writing atomically via a sibling temp file.
+pub(crate) fn set_config_value_at(
+    path: &Path,
+    section: &str,
+    key: &str,
+    toml_value: &str,
+) -> Result<()> {
+    let content = if path.exists() {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        String::new()
+    };
+    let updated = upsert_toml_key(&content, section, key, toml_value);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, &updated)
+        .with_context(|| format!("writing temp config {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Pure, line/section-aware TOML updater that sets `key = toml_value` inside
+/// `[section]` while preserving existing sections, sibling keys, and comments.
+pub(crate) fn upsert_toml_key(content: &str, section: &str, key: &str, toml_value: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let had_trailing_newline = content.ends_with('\n');
+    let target_header = format!("[{section}]");
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 3);
+
+    let mut in_target = false;
+    let mut found_section = false;
+    let mut updated_key = false;
+
+    let parse_header = |line: &str| -> Option<String> {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+            return None;
+        }
+        let end = trimmed.find(']')?;
+        let rest = trimmed[end + 1..].trim();
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return None;
+        }
+        Some(trimmed[..=end].to_string())
+    };
+
+    let matches_key = |line: &str, key: &str| -> Option<usize> {
+        let indent_len = line.len() - line.trim_start().len();
+        let trimmed = &line[indent_len..];
+        if trimmed.starts_with('#') {
+            return None;
+        }
+        let after_key = trimmed.strip_prefix(key)?;
+        let eq_pos = after_key.trim_start();
+        if eq_pos.starts_with('=') {
+            Some(indent_len)
+        } else {
+            None
+        }
+    };
+
+    let insert_before_section_end = |out: &mut Vec<String>, entry: String, before_header: bool| {
+        let mut insert_at = out.len();
+        if before_header {
+            // Skip comments and blank lines attached to the upcoming section header.
+            while insert_at > 0 {
+                let prev = out[insert_at - 1].trim();
+                if prev.is_empty() || prev.starts_with('#') {
+                    insert_at -= 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            while insert_at > 0 && out[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+        }
+        out.insert(insert_at, entry);
+    };
+
+    for line in &lines {
+        if let Some(header) = parse_header(line) {
+            if in_target && !updated_key {
+                insert_before_section_end(&mut out, format!("{key} = {toml_value}"), true);
+                updated_key = true;
+            }
+            in_target = header == target_header;
+            if in_target {
+                found_section = true;
+            }
+            out.push((*line).to_string());
+            continue;
+        }
+
+        if in_target
+            && !updated_key
+            && let Some(indent_len) = matches_key(line, key)
+        {
+            let indent = &line[..indent_len];
+            out.push(format!("{indent}{key} = {toml_value}"));
+            updated_key = true;
+            continue;
+        }
+
+        out.push((*line).to_string());
+    }
+
+    if in_target && !updated_key {
+        insert_before_section_end(&mut out, format!("{key} = {toml_value}"), false);
+    } else if !found_section {
+        if !out.is_empty() && !out.last().is_some_and(|l| l.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push(target_header);
+        out.push(format!("{key} = {toml_value}"));
+    }
+
+    let mut result = out.join("\n");
+    if had_trailing_newline || !result.is_empty() {
+        result.push('\n');
+    }
+    result
+}
+
 /// The user-level list of project roots whose `.icm/` directory may choose
 /// the database: one absolute path per line, next to the config file.
 ///
@@ -1137,5 +1301,83 @@ workspace_id = "wrkspc_01AbCdEf"
         let (config, warning) = load_config_from(None).unwrap();
         assert_eq!(config.recall.limit, Config::default().recall.limit);
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn telemetry_config_defaults_to_off_and_unprompted() {
+        let config = Config::default();
+        assert!(!config.telemetry.enabled);
+        assert_eq!(config.telemetry.consent_given, None);
+
+        let parsed: Config =
+            toml::from_str("[telemetry]\nenabled = true\nconsent_given = true\n").unwrap();
+        assert!(parsed.telemetry.enabled);
+        assert_eq!(parsed.telemetry.consent_given, Some(true));
+    }
+
+    #[test]
+    fn set_user_config_value_empty_and_new_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+
+        set_config_value_at(&path, "telemetry", "enabled", "true").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content, "[telemetry]\nenabled = true\n");
+
+        // Add sibling key in the same section.
+        set_config_value_at(&path, "telemetry", "consent_given", "true").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            content,
+            "[telemetry]\nenabled = true\nconsent_given = true\n"
+        );
+
+        // Add a brand-new section.
+        set_config_value_at(&path, "update", "auto", "\"notify\"").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            content,
+            "[telemetry]\nenabled = true\nconsent_given = true\n\n[update]\nauto = \"notify\"\n"
+        );
+    }
+
+    #[test]
+    fn set_user_config_value_updates_existing_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "\
+# user config comment
+[store]
+path = \"/tmp/icm.db\"
+
+# telemetry preferences
+[telemetry]
+enabled = false
+consent_given = false
+
+[telemetry.extra]
+enabled = true
+
+[update]
+auto = \"off\"
+";
+        std::fs::write(&path, original).unwrap();
+
+        set_config_value_at(&path, "telemetry", "enabled", "true").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# user config comment\n"));
+        assert!(updated.contains("# telemetry preferences\n"));
+        assert!(updated.contains("[telemetry]\nenabled = true\nconsent_given = false\n"));
+        // Sub-section untouched.
+        assert!(updated.contains("[telemetry.extra]\nenabled = true\n"));
+        // Sibling section untouched.
+        assert!(updated.contains("[update]\nauto = \"off\"\n"));
+
+        // Insert missing key before next section header.
+        set_config_value_at(&path, "store", "extra_flag", "false").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains(
+            "[store]\npath = \"/tmp/icm.db\"\nextra_flag = false\n\n# telemetry preferences\n"
+        ));
     }
 }

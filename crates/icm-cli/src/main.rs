@@ -10,6 +10,7 @@ mod bench_format;
 #[cfg(feature = "bench")]
 mod bench_knowledge;
 
+mod compress;
 mod config;
 mod conversation;
 mod extract;
@@ -980,6 +981,28 @@ enum Commands {
         /// Lookback window in hours.
         #[arg(long, default_value = "24")]
         since_hours: u64,
+    },
+
+    /// Compress text or stdin extractively (local LLMLingua-2 ONNX or heuristic).
+    ///
+    /// Preserves fenced code blocks, headings, error lines, file paths, CLI
+    /// flags, numbers, and negations while dropping low-information filler to
+    /// shrink context before offloading or injecting into a prompt.
+    Compress {
+        /// Text to compress (reads stdin when omitted).
+        text: Option<String>,
+        /// Target fraction of tokens to keep in [0.1, 1.0] (default from config: 0.5).
+        #[arg(long)]
+        ratio: Option<f32>,
+        /// Compression backend: heuristic | onnx | onnx:<model> | auto | off.
+        #[arg(long)]
+        mode: Option<String>,
+        /// Bypass compression when input has fewer than N characters (default: 0 on CLI).
+        #[arg(long)]
+        min_chars: Option<usize>,
+        /// Print compression stats (backend, chars, estimated tokens) to stderr.
+        #[arg(long)]
+        stats: bool,
     },
 
     /// Manage the semantic-search runtime (onnxruntime).
@@ -2653,6 +2676,16 @@ fn main() -> Result<()> {
     if let Commands::Telemetry { action } = command {
         return telemetry::run(action, &cfg.telemetry);
     }
+    if let Commands::Compress {
+        text,
+        ratio,
+        mode,
+        min_chars,
+        stats,
+    } = command
+    {
+        return compress::cmd_compress(text, ratio, mode, min_chars, stats, &cfg.compression);
+    }
     if let Commands::Uninstall(opts) = command {
         let code = uninstall::run(opts)?;
         std::process::exit(code);
@@ -3333,7 +3366,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Config => cmd_config(cli_db, &cfg),
-        Commands::Telemetry { .. } => unreachable!("dispatched before open_store"),
+        Commands::Telemetry { .. } | Commands::Compress { .. } => {
+            unreachable!("dispatched before open_store")
+        }
         Commands::Upgrade {
             apply,
             check,
@@ -3524,6 +3559,7 @@ fn main() -> Result<()> {
                         &cfg.memory,
                         &cfg.consolidate,
                         &cfg.extraction,
+                        &cfg.compression,
                     )
                 }
                 HookCommands::Prompt => {
@@ -5459,6 +5495,7 @@ fn cmd_hook_compact(
     memory_cfg: &crate::config::MemoryConfig,
     consolidate_cfg: &crate::config::ConsolidateConfig,
     extraction_cfg: &crate::config::ExtractionConfig,
+    compression_cfg: &crate::config::CompressionConfig,
 ) -> Result<()> {
     let Some(input) = read_stdin_utf8_lossy() else {
         return Ok(());
@@ -5473,16 +5510,25 @@ fn cmd_hook_compact(
         && extraction_cfg.enabled
         && extraction_cfg.summarizer.provider != "none"
     {
-        if enqueue_conversation(store, &input, extraction_cfg, "pre-compact", true) > 0 {
+        if enqueue_conversation_with_compression(
+            store,
+            &input,
+            extraction_cfg,
+            Some(compression_cfg),
+            "pre-compact",
+            true,
+        ) > 0
+        {
             spawn_detached_worker(&["extract-pending", "--limit", "20"], "extraction");
         }
         return Ok(());
     }
-    extract_from_hook_transcript(
+    extract_from_hook_transcript_with_compression(
         store,
         embedder,
         memory_cfg,
         consolidate_cfg,
+        Some(compression_cfg),
         "pre-compact",
         &input,
     )
@@ -5503,6 +5549,17 @@ fn enqueue_conversation(
     store: &Store,
     input: &str,
     extraction_cfg: &crate::config::ExtractionConfig,
+    source: &str,
+    flush: bool,
+) -> usize {
+    enqueue_conversation_with_compression(store, input, extraction_cfg, None, source, flush)
+}
+
+fn enqueue_conversation_with_compression(
+    store: &Store,
+    input: &str,
+    extraction_cfg: &crate::config::ExtractionConfig,
+    compression_cfg: Option<&crate::config::CompressionConfig>,
     source: &str,
     flush: bool,
 ) -> usize {
@@ -5543,10 +5600,14 @@ fn enqueue_conversation(
     let project = project_from_cwd_json(&json).unwrap_or_else(|| "project".to_string());
     let mut enqueued = 0;
     for excerpt in &batch.excerpts {
+        let payload = match compression_cfg {
+            Some(c) => compress::compress_for_compact(excerpt, c),
+            None => std::borrow::Cow::Borrowed(excerpt.as_str()),
+        };
         match store.enqueue_pending_extraction(
             &project,
             conversation::CONVERSATION_ROW_TOOL,
-            excerpt,
+            &payload,
         ) {
             Ok(_) => enqueued += 1,
             Err(e) => {
@@ -5836,6 +5897,26 @@ fn extract_from_hook_transcript(
     source: &str,
     input: &str,
 ) -> Result<()> {
+    extract_from_hook_transcript_with_compression(
+        store,
+        embedder,
+        memory_cfg,
+        consolidate_cfg,
+        None,
+        source,
+        input,
+    )
+}
+
+fn extract_from_hook_transcript_with_compression(
+    store: &Store,
+    embedder: Option<&dyn icm_core::Embedder>,
+    memory_cfg: &crate::config::MemoryConfig,
+    consolidate_cfg: &crate::config::ConsolidateConfig,
+    compression_cfg: Option<&crate::config::CompressionConfig>,
+    source: &str,
+    input: &str,
+) -> Result<()> {
     let json: Value = match serde_json::from_str(input) {
         Ok(v) => v,
         Err(_) => return Ok(()),
@@ -5885,6 +5966,10 @@ fn extract_from_hook_transcript(
     }
 
     let project = project_from_cwd_json(&json).unwrap_or_else(|| "project".to_string());
+    let prepared = match compression_cfg {
+        Some(c) => compress::compress_for_compact(&assistant_text, c),
+        None => std::borrow::Cow::Borrowed(assistant_text.as_str()),
+    };
     // Last 4000 bytes, to keep extraction reasonable.
     extract_assistant_text(
         store,
@@ -5892,7 +5977,7 @@ fn extract_from_hook_transcript(
         memory_cfg,
         consolidate_cfg,
         source,
-        &assistant_text,
+        &prepared,
         4000,
         &project,
         true,
@@ -11032,6 +11117,12 @@ fn cmd_config(cli_db: Option<PathBuf>, cfg: &config::Config) -> Result<()> {
             println!("  {line}");
         }
     }
+    println!();
+    println!("[compression]");
+    println!("  mode = {}", cfg.compression.mode);
+    println!("  target_ratio = {}", cfg.compression.target_ratio);
+    println!("  min_chars = {}", cfg.compression.min_chars);
+    println!("  apply_on_compact = {}", cfg.compression.apply_on_compact);
     println!();
     println!("[recall]");
     println!("  enabled = {}", cfg.recall.enabled);

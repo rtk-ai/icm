@@ -52,6 +52,7 @@ pub struct Config {
     pub memory: MemoryConfig,
     pub embeddings: EmbeddingsConfig,
     pub extraction: ExtractionConfig,
+    pub compression: CompressionConfig,
     pub recall: RecallConfig,
     pub wakeup: WakeUpConfig,
     pub consolidate: ConsolidateConfig,
@@ -277,6 +278,43 @@ impl ConversationExtractionConfig {
             user_chars: self.user_chars.max(1),
             assistant_chars: self.assistant_chars.max(1),
             tool_chars: self.tool_chars.max(1),
+        }
+    }
+}
+
+/// Extractive context compression settings.
+///
+/// Off by default (`mode = "off"`). Set `mode = "heuristic"` for zero-model
+/// extractive compression, `"onnx"` / `"onnx:<model>"` for local LLMLingua-2
+/// ONNX token classification (with automatic heuristic fallback on failure),
+/// or `"auto"` (ONNX when built with `embeddings`, otherwise heuristic).
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct CompressionConfig {
+    /// `"off"` (default), `"heuristic"`, `"onnx"`, `"onnx:<model>"`, or `"auto"`.
+    pub mode: String,
+    /// Target fraction of tokens to keep in `[0.1, 1.0]` (default: `0.5`).
+    pub target_ratio: f32,
+    /// Skip compression on inputs shorter than this many characters (default: `400`).
+    pub min_chars: usize,
+    /// Preserve fenced code blocks (` ``` `) verbatim (default: `true`).
+    pub preserve_code_blocks: bool,
+    /// Preserve headings, errors, stack frames, and diff headers verbatim (default: `true`).
+    pub preserve_structured_lines: bool,
+    /// Apply configured compression during `icm hook compact` (PreCompact)
+    /// when `mode != "off"` (default: `true`).
+    pub apply_on_compact: bool,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".into(),
+            target_ratio: 0.5,
+            min_chars: 400,
+            preserve_code_blocks: true,
+            preserve_structured_lines: true,
+            apply_on_compact: true,
         }
     }
 }
@@ -1100,9 +1138,34 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert!(config.extraction.enabled);
+        assert_eq!(config.compression.mode, "off");
+        assert!((config.compression.target_ratio - 0.5).abs() < 1e-6);
+        assert_eq!(config.compression.min_chars, 400);
+        assert!(config.compression.preserve_code_blocks);
+        assert!(config.compression.preserve_structured_lines);
+        assert!(config.compression.apply_on_compact);
         assert_eq!(config.memory.decay_rate, 0.95);
         assert_eq!(config.recall.limit, 5);
         assert!(config.mcp.compact);
+    }
+
+    #[test]
+    fn test_parse_compression_toml() {
+        let toml_str = r#"
+[compression]
+mode = "onnx:tinybert"
+target_ratio = 0.4
+min_chars = 250
+preserve_code_blocks = true
+apply_on_compact = false
+"#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.compression.mode, "onnx:tinybert");
+        assert!((config.compression.target_ratio - 0.4).abs() < 1e-6);
+        assert_eq!(config.compression.min_chars, 250);
+        assert!(config.compression.preserve_code_blocks);
+        assert!(config.compression.preserve_structured_lines);
+        assert!(!config.compression.apply_on_compact);
     }
 
     #[test]

@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.11.12](https://github.com/rtk-ai/icm/compare/icm-v0.11.11...icm-v0.11.12) (2026-12-23)
+
+
+### Features
+
+* **init:** add antigravity integration support ([631ff8f](https://github.com/rtk-ai/icm/commit/631ff8fdb5a1a7b3e566658c1b72e51f56f4d42e))
+* **init:** add antigravity integration support ([fcf4ed3](https://github.com/rtk-ai/icm/commit/fcf4ed3068671eb1b3c6538171f8514200e6054c)), closes [#540](https://github.com/rtk-ai/icm/issues/540)
+* **init:** add droid, trae, kimi, and cline/kilocode rules for rtk parity ([a5a0e55](https://github.com/rtk-ai/icm/commit/a5a0e55ccc8864f63f4042a71db6203e1af60895))
+* **init:** add droid, trae, kimi, and cline/kilocode rules for rtk parity ([9c4c29a](https://github.com/rtk-ai/icm/commit/9c4c29a84fc163f15992c4daa43ce91913a36537))
+* **init:** add Hermes Agent plugin support ([62c7e5d](https://github.com/rtk-ai/icm/commit/62c7e5d4006c6b8d632aa0ef1fa8415e50a8e447))
+* **init:** add Hermes Agent plugin support ([6f296fd](https://github.com/rtk-ai/icm/commit/6f296fdad82a47d4f937a51e20d1673a0b12fe61)), closes [#552](https://github.com/rtk-ai/icm/issues/552)
+
+
+### Bug Fixes
+
+* **embeddings:** preserve underlying error cause on model download failure ([28a8212](https://github.com/rtk-ai/icm/commit/28a8212703edcd623b9609c71ab7169f9c632db8))
+* **embeddings:** preserve underlying error cause on model download failure ([455646c](https://github.com/rtk-ai/icm/commit/455646c131b3cb957ef4a4f23604685455a43ace)), closes [#568](https://github.com/rtk-ai/icm/issues/568)
+* **extract:** label pending extraction memories and filter fallback junk ([0a3eca7](https://github.com/rtk-ai/icm/commit/0a3eca73655eeb8c0f9afea6180c55acc0156e03))
+* **extract:** label pending extraction memories and filter fallback junk ([97addff](https://github.com/rtk-ai/icm/commit/97addff9cb9c184131a213540659f35d887cd046)), closes [#572](https://github.com/rtk-ai/icm/issues/572)
+* **init:** omit unsupported icm hook pre from Codex hooks ([68c3e85](https://github.com/rtk-ai/icm/commit/68c3e857b55aaa35ac88abbed96d571e0cde99cb))
+* **init:** omit unsupported icm hook pre from Codex hooks ([3bc4873](https://github.com/rtk-ai/icm/commit/3bc4873d167db901b81bce88ae6901976b909d7b)), closes [#569](https://github.com/rtk-ai/icm/issues/569)
+* **transcript:** add prune command and optimize session existence check ([ee4ac00](https://github.com/rtk-ai/icm/commit/ee4ac0047c03994a66e2e016ed96e77eaff2d6d1))
+* **transcript:** add prune command and show real session_log errors ([3a61624](https://github.com/rtk-ai/icm/commit/3a616247d8253dd5f0dc73c7644b7aedae6f3925)), closes [#571](https://github.com/rtk-ai/icm/issues/571)
+
+
+### Performance Improvements
+
+* **recall:** avoid per-row allocations in TOON rendering and cost estimation ([1281cc2](https://github.com/rtk-ai/icm/commit/1281cc2b80aa8e44f73fdcab5110710fe31cfa7c))
+* **recall:** avoid per-row allocations in TOON rendering and cost estimation ([593fb2a](https://github.com/rtk-ai/icm/commit/593fb2aecc4e8ca3b2bf2a21d26b37dba4c874b6))
+* **store,mcp:** batch tool_health query and wrap transcript writes ([866cc8e](https://github.com/rtk-ai/icm/commit/866cc8e7e97a2ba6b664a727813e97ede7eaea40))
+* **store,mcp:** batch tool_health query and wrap transcript writes ([c656ab8](https://github.com/rtk-ai/icm/commit/c656ab84e2b5e17072f80cca1550a3947c930a93))
+* **store:** eliminate per-open blob scan and add transcript indexes ([98c2fd2](https://github.com/rtk-ai/icm/commit/98c2fd231d695a156b89179fb60946e64fecea39))
+* **store:** eliminate per-open blob scan and add transcript indexes ([079de63](https://github.com/rtk-ai/icm/commit/079de63182d877362de93ecbce01ca9464ce3197))
+
 ## [0.11.11](https://github.com/rtk-ai/icm/compare/icm-v0.11.10...icm-v0.11.11) (2026-12-23)
 
 

@@ -106,6 +106,46 @@ impl ModelStatus {
     }
 }
 
+/// Hardware / execution profile for a local ONNX model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HardwareProfile {
+    /// Runs very fast on any CPU (< 30ms typical).
+    CpuFast,
+    /// Comfortable on modern CPUs (Apple Silicon / x86 AVX2).
+    CpuOk,
+    /// Usable on CPU, noticeably faster with GPU (CoreML / CUDA).
+    CpuOrGpu,
+    /// Heavy model (~2 GB+); GPU strongly recommended for low latency.
+    GpuRecommended,
+}
+
+impl HardwareProfile {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::CpuFast => "CPU fast",
+            Self::CpuOk => "CPU ok",
+            Self::CpuOrGpu => "CPU/GPU",
+            Self::GpuRecommended => "GPU rec.",
+        }
+    }
+
+    pub fn detail_label(self) -> &'static str {
+        match self {
+            Self::CpuFast => "CPU: fast (any machine) | GPU: optional",
+            Self::CpuOk => "CPU: good (M-series / AVX2) | GPU: optional",
+            Self::CpuOrGpu => "CPU: moderate | GPU: recommended (CoreML/CUDA)",
+            Self::GpuRecommended => "CPU: slow | GPU: strongly recommended",
+        }
+    }
+}
+
+/// Format a 1..=5 quality rating as stars (`★★★★☆`).
+pub fn format_quality_stars(rating: u8) -> String {
+    let clamped = rating.min(5) as usize;
+    format!("{}{}", "★".repeat(clamped), "☆".repeat(5 - clamped))
+}
+
 /// A catalog entry enriched with live cache status and active-config state.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelEntry {
@@ -114,6 +154,14 @@ pub struct ModelEntry {
     pub repo_id: String,
     pub description: String,
     pub approx_size: String,
+    /// Relative quality rating from 1 to 5 (0 = unknown / uncatalogued).
+    pub quality: u8,
+    /// CPU vs GPU execution guidance.
+    pub hardware: HardwareProfile,
+    /// Typical RAM footprint during inference (e.g. `"~400 MB"`).
+    pub ram_est: String,
+    /// Supported languages (e.g. `"Multilingual"`, `"EN"`, `"EN/ZH"`).
+    pub languages: String,
     pub status: ModelStatus,
     pub active: bool,
     pub is_default: bool,
@@ -125,6 +173,10 @@ struct CatalogSpec {
     repo_id: &'static str,
     description: &'static str,
     approx_size: &'static str,
+    quality: u8,
+    hardware: HardwareProfile,
+    ram_est: &'static str,
+    languages: &'static str,
     is_default: bool,
 }
 
@@ -136,6 +188,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "Qdrant/multilingual-e5-large-onnx",
         description: "Default multilingual 1024d embedder (strong on short dialogue turns)",
         approx_size: "~570 MB",
+        quality: 5,
+        hardware: HardwareProfile::CpuOrGpu,
+        ram_est: "~1.1 GB",
+        languages: "Multilingual",
         is_default: true,
     },
     CatalogSpec {
@@ -144,6 +200,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "intfloat/multilingual-e5-base",
         description: "Balanced multilingual 768d embedder",
         approx_size: "~470 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~750 MB",
+        languages: "Multilingual",
         is_default: false,
     },
     CatalogSpec {
@@ -152,6 +212,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "intfloat/multilingual-e5-small",
         description: "Fast lightweight multilingual 384d embedder",
         approx_size: "~120 MB",
+        quality: 3,
+        hardware: HardwareProfile::CpuFast,
+        ram_est: "~300 MB",
+        languages: "Multilingual",
         is_default: false,
     },
     CatalogSpec {
@@ -160,6 +224,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "BAAI/bge-m3",
         description: "Multilingual 1024d embedder tuned for long documents (8k context)",
         approx_size: "~2.2 GB",
+        quality: 5,
+        hardware: HardwareProfile::GpuRecommended,
+        ram_est: "~2.8 GB",
+        languages: "Multilingual",
         is_default: false,
     },
     CatalogSpec {
@@ -168,6 +236,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "BAAI/bge-small-en-v1.5",
         description: "Ultra-light English 384d embedder",
         approx_size: "~67 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuFast,
+        ram_est: "~200 MB",
+        languages: "EN",
         is_default: false,
     },
     CatalogSpec {
@@ -176,6 +248,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "sentence-transformers/all-MiniLM-L6-v2",
         description: "Classic fast English 384d embedder",
         approx_size: "~90 MB",
+        quality: 3,
+        hardware: HardwareProfile::CpuFast,
+        ram_est: "~220 MB",
+        languages: "EN",
         is_default: false,
     },
     CatalogSpec {
@@ -184,6 +260,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "nomic-ai/nomic-embed-text-v1.5",
         description: "English 768d long-context (8k) embedder",
         approx_size: "~137 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~400 MB",
+        languages: "EN",
         is_default: false,
     },
     // --- Rerankers (Phase 1) ---
@@ -193,6 +273,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: icm_core::DEFAULT_RERANKER_MODEL,
         description: "Default multilingual ONNX cross-encoder reranker",
         approx_size: "~570 MB",
+        quality: 5,
+        hardware: HardwareProfile::CpuOrGpu,
+        ram_est: "~1.1 GB",
+        languages: "Multilingual",
         is_default: true,
     },
     CatalogSpec {
@@ -201,6 +285,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "BAAI/bge-reranker-base",
         description: "Lighter cross-encoder reranker (EN/ZH)",
         approx_size: "~280 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~600 MB",
+        languages: "EN/ZH",
         is_default: false,
     },
     CatalogSpec {
@@ -209,6 +297,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "jinaai/jina-reranker-v2-base-multilingual",
         description: "Multilingual Jina v2 cross-encoder reranker",
         approx_size: "~280 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~650 MB",
+        languages: "Multilingual",
         is_default: false,
     },
     CatalogSpec {
@@ -217,6 +309,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "jinaai/jina-reranker-v1-turbo-en",
         description: "Ultra-fast English cross-encoder reranker",
         approx_size: "~38 MB",
+        quality: 3,
+        hardware: HardwareProfile::CpuFast,
+        ram_est: "~150 MB",
+        languages: "EN",
         is_default: false,
     },
     // --- Compressors (Phase 2) ---
@@ -226,6 +322,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: icm_core::DEFAULT_COMPRESSOR_MODEL,
         description: "Default multilingual LLMLingua-2 mBERT INT8 extractive compressor",
         approx_size: "~178 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~420 MB",
+        languages: "Multilingual",
         is_default: true,
     },
     CatalogSpec {
@@ -234,6 +334,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "atjsh/llmlingua-2-js-tinybert-meetingbank",
         description: "Ultra-fast lightweight LLMLingua-2 TinyBERT compressor",
         approx_size: "~57 MB",
+        quality: 3,
+        hardware: HardwareProfile::CpuFast,
+        ram_est: "~180 MB",
+        languages: "EN",
         is_default: false,
     },
     CatalogSpec {
@@ -242,6 +346,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "Tamarillo/prompt-compressor-small",
         description: "INT8 quantized prompt compressor trained for coding/agent contexts",
         approx_size: "~268 MB",
+        quality: 4,
+        hardware: HardwareProfile::CpuOk,
+        ram_est: "~550 MB",
+        languages: "EN/Code",
         is_default: false,
     },
     CatalogSpec {
@@ -250,6 +358,10 @@ const CURATED_CATALOG: &[CatalogSpec] = &[
         repo_id: "atjsh/llmlingua-2-js-xlm-roberta-large-meetingbank-onnx-v4",
         description: "High-accuracy multilingual XLM-RoBERTa Large INT8 compressor",
         approx_size: "~560 MB",
+        quality: 5,
+        hardware: HardwareProfile::CpuOrGpu,
+        ram_est: "~1.2 GB",
+        languages: "Multilingual",
         is_default: false,
     },
 ];
@@ -417,6 +529,10 @@ pub fn scan_catalog(cache_root: &Path, cfg: &Config) -> Vec<ModelEntry> {
             repo_id: spec.repo_id.to_string(),
             description: spec.description.to_string(),
             approx_size: spec.approx_size.to_string(),
+            quality: spec.quality,
+            hardware: spec.hardware,
+            ram_est: spec.ram_est.to_string(),
+            languages: spec.languages.to_string(),
             status: inspect_repo_cache(cache_root, spec.repo_id),
             active,
             is_default: spec.is_default,
@@ -435,6 +551,10 @@ pub fn scan_catalog(cache_root: &Path, cfg: &Config) -> Vec<ModelEntry> {
             repo_id: emb.to_string(),
             description: "Custom configured embedding model".to_string(),
             approx_size: "—".to_string(),
+            quality: 0,
+            hardware: HardwareProfile::CpuOk,
+            ram_est: "—".to_string(),
+            languages: "—".to_string(),
             status: inspect_repo_cache(cache_root, emb),
             active: true,
             is_default: false,
@@ -450,6 +570,10 @@ pub fn scan_catalog(cache_root: &Path, cfg: &Config) -> Vec<ModelEntry> {
             repo_id: comp.to_string(),
             description: "Custom configured ONNX compressor model".to_string(),
             approx_size: "—".to_string(),
+            quality: 0,
+            hardware: HardwareProfile::CpuOk,
+            ram_est: "—".to_string(),
+            languages: "—".to_string(),
             status: inspect_repo_cache(cache_root, comp),
             active: true,
             is_default: false,
@@ -485,6 +609,10 @@ pub fn scan_catalog(cache_root: &Path, cfg: &Config) -> Vec<ModelEntry> {
                 description: "Cached HuggingFace model on disk (not in curated catalog)"
                     .to_string(),
                 approx_size: "—".to_string(),
+                quality: 0,
+                hardware: HardwareProfile::CpuOk,
+                ram_est: "—".to_string(),
+                languages: "—".to_string(),
                 status,
                 active: false,
                 is_default: false,
@@ -746,21 +874,28 @@ fn print_models_table(
     );
     println!();
     println!(
-        "{:<11} {:<24} {:<11} {:<10} {:<6} MODEL",
-        "CATEGORY", "ALIAS", "STATUS", "SIZE", "ACTIVE"
+        "{:<11} {:<24} {:<7} {:<10} {:<10} {:<10} {:<6} MODEL",
+        "CATEGORY", "ALIAS", "QUALITY", "CPU/GPU", "STATUS", "SIZE", "ACTIVE"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(120));
     for e in &entries {
         let (status_str, size_str) = match e.status {
             ModelStatus::Installed { bytes } => ("installed", format_bytes(bytes)),
             ModelStatus::Partial { bytes } => ("partial", format_bytes(bytes)),
             ModelStatus::Available => ("available", e.approx_size.clone()),
         };
+        let quality_str = if e.quality > 0 {
+            format_quality_stars(e.quality)
+        } else {
+            "—".to_string()
+        };
         let active_str = if e.active { "*" } else { "" };
         println!(
-            "{:<11} {:<24} {:<11} {:<10} {:<6} {}",
+            "{:<11} {:<24} {:<7} {:<10} {:<10} {:<10} {:<6} {}",
             e.category.label(),
             e.alias,
+            quality_str,
+            e.hardware.short_label(),
             status_str,
             size_str,
             active_str,
@@ -800,8 +935,9 @@ pub(crate) mod tui_view {
     };
 
     use super::{
-        ModelCategory, ModelEntry, ModelStatus, activate_model_entry, download_model_entry,
-        format_bytes, model_cache_dir, remove_cached_model, scan_catalog,
+        HardwareProfile, ModelCategory, ModelEntry, ModelStatus, activate_model_entry,
+        download_model_entry, format_bytes, format_quality_stars, model_cache_dir,
+        remove_cached_model, scan_catalog,
     };
     use crate::config::{self, Config};
 
@@ -1019,7 +1155,7 @@ pub(crate) mod tui_view {
             .constraints([
                 Constraint::Length(3), // Summary header
                 Constraint::Min(6),    // Model table
-                Constraint::Length(5), // Selected model details
+                Constraint::Length(6), // Selected model details (quality, CPU/GPU, RAM, config)
             ])
             .split(area);
 
@@ -1120,10 +1256,30 @@ pub(crate) mod tui_view {
                     Cell::from("")
                 };
 
+                let quality_cell = if e.quality > 0 {
+                    let q_color = match e.quality {
+                        5 => Color::Yellow,
+                        4 => Color::Green,
+                        _ => Color::Gray,
+                    };
+                    Cell::from(format_quality_stars(e.quality)).style(Style::default().fg(q_color))
+                } else {
+                    Cell::from("—").style(Style::default().fg(Color::DarkGray))
+                };
+
+                let hw_color = match e.hardware {
+                    HardwareProfile::CpuFast => Color::Green,
+                    HardwareProfile::CpuOk => Color::Cyan,
+                    HardwareProfile::CpuOrGpu => Color::Yellow,
+                    HardwareProfile::GpuRecommended => Color::Magenta,
+                };
+
                 Row::new(vec![
                     Cell::from(e.category.label()).style(Style::default().fg(cat_color)),
                     Cell::from(e.alias.clone())
                         .style(Style::default().add_modifier(Modifier::BOLD)),
+                    quality_cell,
+                    Cell::from(e.hardware.short_label()).style(Style::default().fg(hw_color)),
                     Cell::from(status_text).style(status_style),
                     Cell::from(size_text),
                     active_cell,
@@ -1133,7 +1289,7 @@ pub(crate) mod tui_view {
             .collect();
 
         let table_header = Row::new(vec![
-            "Category", "Alias", "Status", "Size", "Active", "Model",
+            "Category", "Alias", "Quality", "CPU/GPU", "Status", "Size", "Active", "Model",
         ])
         .style(
             Style::default()
@@ -1145,12 +1301,14 @@ pub(crate) mod tui_view {
         let table = Table::new(
             rows,
             [
-                Constraint::Length(11),
-                Constraint::Length(24),
-                Constraint::Length(12),
                 Constraint::Length(10),
+                Constraint::Length(23),
+                Constraint::Length(7),
                 Constraint::Length(9),
-                Constraint::Min(24),
+                Constraint::Length(11),
+                Constraint::Length(9),
+                Constraint::Length(8),
+                Constraint::Min(20),
             ],
         )
         .header(table_header)
@@ -1182,10 +1340,26 @@ pub(crate) mod tui_view {
                 }
                 ModelCategory::Other => "Manual configuration".to_string(),
             };
+            let quality_summary = if sel.quality > 0 {
+                format!("{} ({}/5)", format_quality_stars(sel.quality), sel.quality)
+            } else {
+                "Uncatalogued".to_string()
+            };
             vec![
                 Line::from(vec![
                     Span::styled(" Description: ", Style::default().fg(Color::DarkGray)),
                     Span::raw(sel.description.clone()),
+                    Span::styled("  [", Style::default().fg(Color::DarkGray)),
+                    Span::styled(sel.languages.clone(), Style::default().fg(Color::White)),
+                    Span::styled("]", Style::default().fg(Color::DarkGray)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Quality:     ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(quality_summary, Style::default().fg(Color::Yellow)),
+                    Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(sel.hardware.detail_label()),
+                    Span::styled("  |  RAM: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(sel.ram_est.clone()),
                 ]),
                 Line::from(vec![
                     Span::styled(" Config key:  ", Style::default().fg(Color::DarkGray)),
@@ -1194,7 +1368,7 @@ pub(crate) mod tui_view {
                 Line::from(vec![
                     Span::styled(" Actions:     ", Style::default().fg(Color::DarkGray)),
                     Span::raw(
-                        "d: download  |  Enter/u: activate in config.toml  |  x: remove from cache  |  f: filter category",
+                        "d: download  |  Enter/u: activate in config.toml  |  x: remove  |  f: filter",
                     ),
                 ]),
             ]
@@ -1465,5 +1639,22 @@ mod tests {
         assert_eq!(format_bytes(4096), "4 KB");
         assert_eq!(format_bytes(178 * 1024 * 1024), "178.0 MB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn quality_stars_and_catalog_ratings_are_valid() {
+        assert_eq!(format_quality_stars(5), "★★★★★");
+        assert_eq!(format_quality_stars(4), "★★★★☆");
+        assert_eq!(format_quality_stars(3), "★★★☆☆");
+        assert_eq!(format_quality_stars(9), "★★★★★");
+        for spec in CURATED_CATALOG {
+            assert!(
+                (1..=5).contains(&spec.quality),
+                "bad rating for {}",
+                spec.alias
+            );
+            assert!(!spec.ram_est.is_empty());
+            assert!(!spec.languages.is_empty());
+        }
     }
 }

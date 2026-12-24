@@ -152,8 +152,12 @@ jobs:
       - name: Build
         # Target-specific, so a no-op for non-musl targets: sqlite-vec.c uses
         # BSD type names (u_int8_t/…) that glibc provides but musl does not.
+        # ICM_TELEMETRY_URL / ICM_TELEMETRY_TOKEN are optional compile-time
+        # values matching rtk-ai/rtk; empty/unset disables telemetry completely.
         env:
           CFLAGS_x86_64_unknown_linux_musl: "-Du_int8_t=uint8_t -Du_int16_t=uint16_t -Du_int32_t=uint32_t -Du_int64_t=uint64_t"
+          ICM_TELEMETRY_URL: ${{ vars.ICM_TELEMETRY_URL }}
+          ICM_TELEMETRY_TOKEN: ${{ secrets.ICM_TELEMETRY_TOKEN }}
         run: cargo build --release --target ${{ matrix.target }} -p icm-cli ${{ matrix.flags }}
 
       - name: Download third-party licenses
@@ -216,6 +220,9 @@ jobs:
 
       - name: Build binary
         # Same feature set as the x86_64-unknown-linux-gnu archive.
+        env:
+          ICM_TELEMETRY_URL: ${{ vars.ICM_TELEMETRY_URL }}
+          ICM_TELEMETRY_TOKEN: ${{ secrets.ICM_TELEMETRY_TOKEN }}
         run: cargo build --release -p icm-cli --no-default-features --features embeddings-dynamic,tui,http-api,backend-sqlite,postgres,opensearch
 
       - name: Build .deb

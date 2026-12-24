@@ -44,7 +44,8 @@ const TAB_MEMORIES: usize = 2;
 const TAB_HEALTH: usize = 3;
 const TAB_MEMOIRS: usize = 4;
 const TAB_GRAPH: usize = 5;
-const TAB_COUNT: usize = 6;
+const TAB_MODELS: usize = 6;
+const TAB_COUNT: usize = 7;
 
 /// Most nodes the Graph tab lays out and draws. The layout is O(n^2) and
 /// runs on the UI thread (measured: 300 nodes ~50ms, 3300 ~4s, 12500 ~50s
@@ -61,6 +62,7 @@ enum Confirm {
     ConsolidateTopic { topic: String },
     PruneStale,
     DecayAll,
+    RemoveModel { alias: String, repo_id: String },
 }
 
 /// Status message with auto-clear
@@ -115,6 +117,8 @@ struct App<'a> {
     /// not eagerly at startup, since it's a full-store scan — no point
     /// paying that cost for a session that never opens the tab.
     graph: GraphViewState,
+    /// Local ONNX models tab state (Embeddings, Rerankers, Compressors).
+    models_view: crate::models::tui_view::ModelsViewState,
 }
 
 /// State for the Graph tab: the node set, precomputed layout, and the
@@ -195,6 +199,9 @@ impl<'a> App<'a> {
             summarizer_cfg_error: None,
             embedder,
             graph: GraphViewState::new(),
+            models_view: crate::models::tui_view::ModelsViewState::new(
+                &crate::config::Config::default(),
+            ),
         };
 
         app.load_topic_memories(store);
@@ -499,7 +506,10 @@ pub fn run_dashboard(
     // the TUI honors the same config as the CLI. Errors are swallowed: the
     // default (provider = "none") preserves the historical lexical behavior.
     match crate::config::load_config() {
-        Ok(cfg) => app.summarizer_cfg = cfg.consolidate.summarizer,
+        Ok(cfg) => {
+            app.models_view.refresh(&cfg);
+            app.summarizer_cfg = cfg.consolidate.summarizer;
+        }
         // Not swallowed into "provider = none": a broken config.toml would
         // silently turn the consolidate action into a lexical join that
         // deletes the originals. The action reports it instead.
@@ -517,6 +527,13 @@ fn run_loop(
     db_path: Option<&str>,
 ) -> Result<()> {
     loop {
+        if let Some(outcome) = app.models_view.poll_download() {
+            match outcome {
+                Ok(msg) => app.set_status(msg, Color::Green),
+                Err(msg) => app.set_status(msg, Color::Red),
+            }
+        }
+
         terminal.draw(|f| draw(f, app))?;
 
         if event::poll(Duration::from_millis(250))? {
@@ -610,12 +627,16 @@ fn run_loop(
                         app.next_tab();
                         if app.tab == TAB_GRAPH {
                             app.load_graph(store);
+                        } else if app.tab == TAB_MODELS {
+                            app.models_view.refresh_from_disk_config();
                         }
                     }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         app.prev_tab();
                         if app.tab == TAB_GRAPH {
                             app.load_graph(store);
+                        } else if app.tab == TAB_MODELS {
+                            app.models_view.refresh_from_disk_config();
                         }
                     }
                     KeyCode::Char('1') => app.tab = TAB_OVERVIEW,
@@ -626,6 +647,10 @@ fn run_loop(
                     KeyCode::Char('6') => {
                         app.tab = TAB_GRAPH;
                         app.load_graph(store);
+                    }
+                    KeyCode::Char('7') => {
+                        app.tab = TAB_MODELS;
+                        app.models_view.refresh_from_disk_config();
                     }
                     // List navigation
                     KeyCode::Down | KeyCode::Char('j') => match app.tab {
@@ -654,6 +679,7 @@ fn run_loop(
                         TAB_GRAPH if !app.graph.nodes.is_empty() => {
                             app.graph.selected = (app.graph.selected + 1) % app.graph.nodes.len();
                         }
+                        TAB_MODELS => app.models_view.select_next(),
                         _ => {}
                     },
                     KeyCode::Up | KeyCode::Char('k') => match app.tab {
@@ -682,6 +708,7 @@ fn run_loop(
                                 .checked_sub(1)
                                 .unwrap_or(app.graph.nodes.len() - 1);
                         }
+                        TAB_MODELS => app.models_view.select_prev(),
                         _ => {}
                     },
                     // Zoom (Graph tab)
@@ -706,6 +733,7 @@ fn run_loop(
                         TAB_HEALTH if !app.health.is_empty() => {
                             app.health_state.select(Some(0));
                         }
+                        TAB_MODELS => app.models_view.select_first(),
                         _ => {}
                     },
                     KeyCode::Char('G') => match app.tab {
@@ -719,6 +747,7 @@ fn run_loop(
                         TAB_HEALTH if !app.health.is_empty() => {
                             app.health_state.select(Some(app.health.len() - 1));
                         }
+                        TAB_MODELS => app.models_view.select_last(),
                         _ => {}
                     },
                     // Enter on topics tab -> switch to memories
@@ -738,8 +767,41 @@ fn run_loop(
                         if app.tab == TAB_GRAPH {
                             app.graph.loaded = false;
                             app.load_graph(store);
+                        } else if app.tab == TAB_MODELS {
+                            app.models_view.refresh_from_disk_config();
                         }
                         app.set_status("Refreshed", Color::Green);
+                    }
+                    // === Models tab actions ===
+                    KeyCode::Char('f') if app.tab == TAB_MODELS => {
+                        app.models_view.cycle_filter();
+                    }
+                    KeyCode::Char('d') if app.tab == TAB_MODELS => {
+                        match app.models_view.start_download_selected() {
+                            Ok(msg) => app.set_status(msg, Color::Cyan),
+                            Err(msg) => app.set_status(msg, Color::Red),
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Char('u') if app.tab == TAB_MODELS => {
+                        match app.models_view.activate_selected() {
+                            Ok(msg) => app.set_status(msg, Color::Green),
+                            Err(msg) => app.set_status(msg, Color::Red),
+                        }
+                    }
+                    KeyCode::Char('x') | KeyCode::Delete if app.tab == TAB_MODELS => {
+                        if let Some(sel) = app.models_view.selected_entry() {
+                            if sel.status == crate::models::ModelStatus::Available {
+                                app.set_status(
+                                    format!("{} is not cached on disk", sel.alias),
+                                    Color::Yellow,
+                                );
+                            } else {
+                                app.confirm = Confirm::RemoveModel {
+                                    alias: sel.alias.clone(),
+                                    repo_id: sel.repo_id.clone(),
+                                };
+                            }
+                        }
                     }
                     // === Actions ===
                     // d: delete selected memory (Memories tab)
@@ -922,6 +984,10 @@ fn execute_confirm(app: &mut App, store: &Store, db_path: Option<&str>) {
             }
             Err(e) => app.set_status(format!("Error: {e}"), Color::Red),
         },
+        Confirm::RemoveModel { repo_id, .. } => match app.models_view.remove_repo(&repo_id) {
+            Ok(msg) => app.set_status(msg, Color::Green),
+            Err(msg) => app.set_status(msg, Color::Red),
+        },
         Confirm::None => {}
     }
 }
@@ -949,6 +1015,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         TAB_HEALTH => draw_health(f, app, chunks[1]),
         TAB_MEMOIRS => draw_memoirs(f, app, chunks[1]),
         TAB_GRAPH => draw_graph(f, app, chunks[1]),
+        TAB_MODELS => crate::models::tui_view::draw_models_view(f, &mut app.models_view, chunks[1]),
         _ => {}
     }
 
@@ -968,7 +1035,7 @@ fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     let titles = vec![
-        "Overview", "Topics", "Memories", "Health", "Memoirs", "Graph",
+        "Overview", "Topics", "Memories", "Health", "Memoirs", "Graph", "Models",
     ];
     let tabs = Tabs::new(titles)
         .block(
@@ -1001,9 +1068,10 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             TAB_HEALTH => " | c: consolidate | p: prune",
             TAB_MEMOIRS => "",
             TAB_GRAPH => " | j/k: select node | +/-: zoom",
+            TAB_MODELS => " | f: filter | d: download | Enter/u: activate | x: remove",
             _ => "",
         };
-        format!(" q: quit | Tab/1-6: tabs | j/k: nav | /: search | r: refresh | ?: help{actions}")
+        format!(" q: quit | Tab/1-7: tabs | j/k: nav | /: search | r: refresh | ?: help{actions}")
     };
     let bar = Paragraph::new(help).style(Style::default().fg(Color::DarkGray).bg(Color::Black));
     f.render_widget(bar, area);
@@ -1602,7 +1670,7 @@ fn draw_help_overlay(f: &mut Frame) {
             "  Navigation",
             Style::default().fg(Color::Yellow).bold(),
         )),
-        Line::from("  Tab / 1-6       Switch tab"),
+        Line::from("  Tab / 1-7       Switch tab"),
         Line::from("  j/k or Up/Down  Navigate list"),
         Line::from("  g / G           Jump to top / bottom"),
         Line::from("  Enter           Select (Topics -> Memories)"),
@@ -1614,6 +1682,7 @@ fn draw_help_overlay(f: &mut Frame) {
         )),
         Line::from("  j/k             Select next/prev node   [Graph]"),
         Line::from("  + / -           Zoom in / out           [Graph]"),
+        Line::from("  d / u / x / f   Download/Use/Del/Filter [Models]"),
         Line::from(""),
         Line::from(Span::styled(
             "  Search",
@@ -1690,6 +1759,9 @@ fn draw_confirm_overlay(f: &mut Frame, app: &App) {
         }
         Confirm::PruneStale => "Prune all stale memories (weight < 0.1)?".to_string(),
         Confirm::DecayAll => "Apply decay (0.95) to all memories?".to_string(),
+        Confirm::RemoveModel { alias, repo_id } => {
+            format!("Remove cached model {alias} ({repo_id})?")
+        }
         Confirm::None => return,
     };
 

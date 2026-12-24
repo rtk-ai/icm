@@ -30,6 +30,7 @@ mod install_manifest;
 mod jev;
 #[cfg(test)]
 mod learn_tests;
+mod models;
 #[cfg(feature = "http-api")]
 mod tls;
 // First-launch onnxruntime resolution for the load-dynamic embeddings build
@@ -1003,6 +1004,20 @@ enum Commands {
         /// Print compression stats (backend, chars, estimated tokens) to stderr.
         #[arg(long)]
         stats: bool,
+    },
+
+    /// Manage local ONNX models (Embeddings, Rerankers, Compressors).
+    ///
+    /// Inspect what is downloaded in ICM's model cache vs. available to
+    /// download, prefetch models, activate them in `config.toml`, or remove
+    /// cached models to reclaim disk space. Pass `--tui` for an interactive
+    /// terminal interface.
+    Models {
+        /// Launch the interactive TUI model manager.
+        #[arg(long)]
+        tui: bool,
+        #[command(subcommand)]
+        action: Option<models::ModelsAction>,
     },
 
     /// Manage the semantic-search runtime (onnxruntime).
@@ -2686,6 +2701,9 @@ fn main() -> Result<()> {
     {
         return compress::cmd_compress(text, ratio, mode, min_chars, stats, &cfg.compression);
     }
+    if let Commands::Models { tui, action } = command {
+        return models::cmd_models(tui, action, &cfg);
+    }
     if let Commands::Uninstall(opts) = command {
         let code = uninstall::run(opts)?;
         std::process::exit(code);
@@ -3366,7 +3384,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Config => cmd_config(cli_db, &cfg),
-        Commands::Telemetry { .. } | Commands::Compress { .. } => {
+        Commands::Telemetry { .. } | Commands::Compress { .. } | Commands::Models { .. } => {
             unreachable!("dispatched before open_store")
         }
         Commands::Upgrade {

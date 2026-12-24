@@ -231,6 +231,38 @@ impl FastEmbedder {
         })
     }
 
+    /// Pre-download `model_name` into ICM's shared model cache directory.
+    ///
+    /// Pass `show_progress = false` when invoked from a TUI so `indicatif`
+    /// progress bars do not write over the alternate screen.
+    pub fn download_model(model_name: &str, show_progress: bool) -> IcmResult<()> {
+        let (emb_model, _) = resolve_model(model_name)?;
+        let cache = cache_dir();
+        std::fs::create_dir_all(&cache)
+            .and_then(|()| cachedir::ensure_tag(&cache))
+            .unwrap_or_else(|e| tracing::warn!("could not tag cache dir: {e}"));
+        #[cfg(feature = "embeddings-dynamic")]
+        if !onnxruntime_dylib_available() {
+            return Err(IcmError::Embedding(
+                "onnxruntime runtime not found for this load-dynamic build; \
+                 run `icm embeddings download` (or set ORT_DYLIB_PATH) first"
+                    .to_string(),
+            ));
+        }
+        let _ = TextEmbedding::try_new(
+            TextInitOptions::new(emb_model)
+                .with_show_download_progress(show_progress)
+                .with_cache_dir(cache),
+        )
+        .map_err(|e| {
+            IcmError::Embedding(format!(
+                "failed to download embedding model {model_name}: {}",
+                format_error_chain(&e)
+            ))
+        })?;
+        Ok(())
+    }
+
     /// Run `f` against the lazily-initialized model, holding the lock for
     /// the duration of the call (fastembed 6's `embed` needs `&mut self`).
     fn with_loaded_model<R>(

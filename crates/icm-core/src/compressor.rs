@@ -795,6 +795,17 @@ mod onnx {
             &self.spec
         }
 
+        /// Pre-download `spec` (`tokenizer.json` + ONNX weights) into ICM's
+        /// shared model cache directory without initializing an ONNX session.
+        ///
+        /// Pass `show_progress = false` when invoked from a TUI so `indicatif`
+        /// progress bars do not write over the alternate screen.
+        pub fn download_model(spec: &str, show_progress: bool) -> IcmResult<()> {
+            let resolved = canonical_compressor_model(spec)?;
+            let _ = resolve_model_files(&resolved, show_progress)?;
+            Ok(())
+        }
+
         /// Compress `text` using the ONNX token-classification model.
         pub fn compress(
             &self,
@@ -851,7 +862,7 @@ mod onnx {
                     ));
                 }
 
-                let (tokenizer_path, model_path) = resolve_model_files(&self.spec)?;
+                let (tokenizer_path, model_path) = resolve_model_files(&self.spec, true)?;
                 let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
                     IcmError::Embedding(format!(
                         "failed to load compressor tokenizer {}: {e}",
@@ -888,10 +899,13 @@ mod onnx {
         }
     }
 
-    fn resolve_model_files(spec: &CompressorModelSpec) -> IcmResult<(PathBuf, PathBuf)> {
+    fn resolve_model_files(
+        spec: &CompressorModelSpec,
+        show_progress: bool,
+    ) -> IcmResult<(PathBuf, PathBuf)> {
         match spec {
             CompressorModelSpec::LocalDir(dir) => resolve_local_files(dir),
-            CompressorModelSpec::HuggingFace(repo_id) => resolve_hf_files(repo_id),
+            CompressorModelSpec::HuggingFace(repo_id) => resolve_hf_files(repo_id, show_progress),
         }
     }
 
@@ -916,7 +930,7 @@ mod onnx {
         )))
     }
 
-    fn resolve_hf_files(repo_id: &str) -> IcmResult<(PathBuf, PathBuf)> {
+    fn resolve_hf_files(repo_id: &str, show_progress: bool) -> IcmResult<(PathBuf, PathBuf)> {
         let cache = cache_dir();
         std::fs::create_dir_all(&cache)
             .and_then(|()| cachedir::ensure_tag(&cache))
@@ -924,6 +938,7 @@ mod onnx {
 
         let api = ApiBuilder::new()
             .with_cache_dir(cache)
+            .with_progress(show_progress)
             .build()
             .map_err(|e| {
                 IcmError::Embedding(format!(

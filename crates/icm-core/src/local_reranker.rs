@@ -153,6 +153,39 @@ mod runner {
             self.model_code
         }
 
+        /// Pre-download `spec` into ICM's shared model cache directory.
+        ///
+        /// Pass `show_progress = false` when invoked from a TUI so `indicatif`
+        /// progress bars do not write over the alternate screen.
+        pub fn download_model(spec: &str, show_progress: bool) -> IcmResult<()> {
+            let model_code = canonical_reranker_model(spec)?;
+            let rerank_model = resolve_reranker_model(model_code)?;
+            let cache = cache_dir();
+            std::fs::create_dir_all(&cache)
+                .and_then(|()| cachedir::ensure_tag(&cache))
+                .unwrap_or_else(|e| tracing::warn!("could not tag cache dir: {e}"));
+            #[cfg(feature = "embeddings-dynamic")]
+            if !crate::fastembed_embedder::onnxruntime_dylib_available() {
+                return Err(IcmError::Embedding(
+                    "onnxruntime runtime not found for this load-dynamic build; \
+                     run `icm embeddings download` (or set ORT_DYLIB_PATH) first"
+                        .to_string(),
+                ));
+            }
+            let _ = TextRerank::try_new(
+                RerankInitOptions::new(rerank_model)
+                    .with_cache_dir(cache)
+                    .with_show_download_progress(show_progress),
+            )
+            .map_err(|e| {
+                IcmError::Embedding(format!(
+                    "failed to download local reranker model {model_code}: {}",
+                    format_error_chain(&e)
+                ))
+            })?;
+            Ok(())
+        }
+
         fn with_loaded_model<R>(
             &self,
             f: impl FnOnce(&mut TextRerank) -> IcmResult<R>,

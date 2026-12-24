@@ -21,9 +21,9 @@ use crate::error::{IcmError, IcmResult};
 use crate::local_reranker::logit_to_prob;
 
 /// Default local LLMLingua-2 ONNX extractive compressor model (multilingual
-/// mBERT, trained on MeetingBank).
+/// mBERT, trained on MeetingBank, standard INT8 quantized ONNX).
 pub const DEFAULT_COMPRESSOR_MODEL: &str =
-    "Younicorn/llmlingua-2-bert-base-multilingual-cased-meetingbank-ONNX";
+    "atjsh/llmlingua-2-js-bert-base-multilingual-cased-meetingbank-onnx-v4";
 
 /// Resolved target for [`OnnxCompressor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,14 +75,14 @@ pub fn canonical_compressor_model(spec: &str) -> IcmResult<CompressorModelSpec> 
         | "llmlingua-2-mbert"
         | "mbert"
         | "bert"
-        | "younicorn/llmlingua-2-bert-base-multilingual-cased-meetingbank-onnx" => Ok(
+        | "atjsh/llmlingua-2-js-bert-base-multilingual-cased-meetingbank-onnx-v4" => Ok(
             CompressorModelSpec::HuggingFace(DEFAULT_COMPRESSOR_MODEL.to_string()),
         ),
         "llmlingua-2-xlm-roberta"
         | "xlm-roberta"
-        | "younicorn/llmlingua-2-xlm-roberta-large-meetingbank-onnx" => {
+        | "atjsh/llmlingua-2-js-xlm-roberta-large-meetingbank-onnx-v4" => {
             Ok(CompressorModelSpec::HuggingFace(
-                "Younicorn/llmlingua-2-xlm-roberta-large-meetingbank-ONNX".to_string(),
+                "atjsh/llmlingua-2-js-xlm-roberta-large-meetingbank-onnx-v4".to_string(),
             ))
         }
         "prompt-compressor-small" | "tamarillo/prompt-compressor-small" => Ok(
@@ -734,11 +734,17 @@ mod onnx {
     const INITIAL_WORD_CHUNK: usize = 200;
 
     /// Candidate ONNX model paths inside a HuggingFace repo or local dir,
-    /// ordered to prefer quantized weights first for faster CPU inference.
+    /// ordered to prefer standard INT8 quantized weights first for faster CPU
+    /// inference, then FP32/FP16/FP8 fallbacks for community exports.
     const ONNX_CANDIDATES: &[&str] = &[
         "onnx/model_quantized.onnx",
+        "onnx/model_int8.onnx",
         "onnx/model.onnx",
+        "onnx/model_fp16.onnx",
+        "onnx/model_q4f16.onnx",
+        "onnx/model_fp8.onnx",
         "model_quantized.onnx",
+        "model_int8.onnx",
         "model.onnx",
     ];
 
@@ -1100,7 +1106,7 @@ mod tests {
         assert_eq!(
             canonical_compressor_model("xlm-roberta").unwrap(),
             CompressorModelSpec::HuggingFace(
-                "Younicorn/llmlingua-2-xlm-roberta-large-meetingbank-ONNX".to_string()
+                "atjsh/llmlingua-2-js-xlm-roberta-large-meetingbank-onnx-v4".to_string()
             )
         );
         assert_eq!(

@@ -527,7 +527,7 @@ fn run_loop(
     db_path: Option<&str>,
 ) -> Result<()> {
     loop {
-        if let Some(outcome) = app.models_view.poll_download() {
+        if let Some(outcome) = app.models_view.poll_worker() {
             match outcome {
                 Ok(msg) => app.set_status(msg, Color::Green),
                 Err(msg) => app.set_status(msg, Color::Red),
@@ -780,6 +780,12 @@ fn run_loop(
                         match app.models_view.start_download_selected() {
                             Ok(msg) => app.set_status(msg, Color::Cyan),
                             Err(msg) => app.set_status(msg, Color::Red),
+                        }
+                    }
+                    KeyCode::Char('b') if app.tab == TAB_MODELS => {
+                        match app.models_view.start_bench_selected() {
+                            Ok(msg) => app.set_status(msg, Color::Cyan),
+                            Err(msg) => app.set_status(msg, Color::Yellow),
                         }
                     }
                     KeyCode::Enter | KeyCode::Char('u') if app.tab == TAB_MODELS => {
@@ -1068,7 +1074,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             TAB_HEALTH => " | c: consolidate | p: prune",
             TAB_MEMOIRS => "",
             TAB_GRAPH => " | j/k: select node | +/-: zoom",
-            TAB_MODELS => " | f: filter | d: download | Enter/u: activate | x: remove",
+            TAB_MODELS => " | f: filter | d: download | b: bench | Enter/u: activate | x: remove",
             _ => "",
         };
         format!(" q: quit | Tab/1-7: tabs | j/k: nav | /: search | r: refresh | ?: help{actions}")
@@ -1682,7 +1688,7 @@ fn draw_help_overlay(f: &mut Frame) {
         )),
         Line::from("  j/k             Select next/prev node   [Graph]"),
         Line::from("  + / -           Zoom in / out           [Graph]"),
-        Line::from("  d / u / x / f   Download/Use/Del/Filter [Models]"),
+        Line::from("  d/b/u/x/f       Download/Bench/Use/Del/Filter [Models]"),
         Line::from(""),
         Line::from(Span::styled(
             "  Search",

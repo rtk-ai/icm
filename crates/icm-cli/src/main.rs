@@ -15,6 +15,7 @@ mod config;
 mod conversation;
 mod extract;
 mod extract_semantic;
+mod hardware;
 // Force-directed layout for the memory-relationship graph view: the TUI's
 // own 2D layout, and (issue: large real stores scatter/stall when laid out
 // client-side in the browser) a 3D variant the web dashboard now computes

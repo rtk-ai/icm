@@ -79,8 +79,9 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        // OR-joined, same reasoning as `search_hybrid`.
-        let match_expr = sanitize_fts_query_any(q.text);
+        // OR-joined, same reasoning as `search_hybrid`, and tolerant to
+        // inflection: the index does not stem.
+        let match_expr = sanitize_fts_query_any_inflected(q.text);
         let embedding = q.embedding.filter(|e| !e.is_empty());
 
         let mut depth = q.depth.clamp(MIN_DEPTH, MAX_DEPTH);
@@ -886,6 +887,37 @@ mod tests {
                 .search_ranked(&query(text, None, 5, 50), &all)
                 .unwrap();
             assert_eq!(ids(&hits), vec!["s-1"], "text = {text:?}");
+        }
+    }
+
+    /// The index does not stem: without a vector arm, a question in one
+    /// form of a word must still find a memory written in another.
+    #[test]
+    fn lexical_arm_matches_other_forms_of_a_word() {
+        let store = store();
+        put(&store, "d-1", "ops", "the deployment runs on fridays", None);
+        put(&store, "i-1", "ops", "one implementation is in rust", None);
+        put(&store, "x-1", "ops", "nothing about the subject here", None);
+
+        for (text, want) in [
+            ("deployed", "d-1"),
+            ("deploy", "d-1"),
+            ("deployments", "d-1"),
+            ("implementations", "i-1"),
+        ] {
+            let hits = store
+                .search_ranked(&query(text, None, 5, 50), &all)
+                .unwrap();
+            assert_eq!(ids(&hits), vec![want], "text = {text:?}");
+        }
+
+        // A short word, or one the stem only sits inside, is not matched.
+        for text in ["runs", "ployment"] {
+            let hits = store
+                .search_ranked(&query(text, None, 5, 50), &all)
+                .unwrap();
+            let want: Vec<&str> = if text == "runs" { vec!["d-1"] } else { vec![] };
+            assert_eq!(ids(&hits), want, "text = {text:?}");
         }
     }
 }

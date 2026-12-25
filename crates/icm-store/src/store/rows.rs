@@ -205,6 +205,70 @@ pub(crate) fn sanitize_fts_query_any(query: &str) -> String {
     quoted_fts_tokens(query).join(" OR ")
 }
 
+/// Shortest stem searched as a prefix: under it, a prefix matches unrelated
+/// words ("use", from "uses", would find "user" and "useful").
+const INFLECTION_MIN_STEM: usize = 4;
+
+/// Shortest uninflected word searched as a prefix, so that "deploy" also
+/// finds "deployed" and "deployment".
+const INFLECTION_MIN_WORD: usize = 5;
+
+/// Endings removed to get a stem, the longest first.
+const INFLECTION_SUFFIXES: &[&str] = &["ies", "ing", "es", "ed", "s"];
+
+/// The prefix to search for `word`, when it can stand for its inflected
+/// forms: its stem if it ends in a known suffix, else the word itself.
+/// `None` for a word that is too short, is a function word, or is not
+/// written in Latin letters only (a number, an identifier, CJK).
+fn inflection_prefix(word: &str) -> Option<&str> {
+    let latin = |c: char| c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&c);
+    if word.is_empty() || !word.chars().all(latin) {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    if CONCEPT_QUERY_STOP_WORDS.contains(&lower.as_str()) {
+        return None;
+    }
+    for suffix in INFLECTION_SUFFIXES {
+        let Some(cut) = word.len().checked_sub(suffix.len()) else {
+            continue;
+        };
+        if word.is_char_boundary(cut) && word[cut..].eq_ignore_ascii_case(suffix) {
+            let stem = &word[..cut];
+            if stem.chars().count() >= INFLECTION_MIN_STEM {
+                return Some(stem);
+            }
+        }
+    }
+    (word.chars().count() >= INFLECTION_MIN_WORD).then_some(word)
+}
+
+/// OR-joined like [`sanitize_fts_query_any`], with each content word
+/// searched as a prefix of its stem: the index does not stem, so
+/// "implementations" would not find a memory that says "implementation",
+/// nor "deployed" one that says "deployment".
+///
+/// Measured keyword-only, recall of the gold sessions (2026-12-25):
+/// LoCoMo any@1 66.5 % -> 69.2 %, any@10 94.2 % -> 95.5 %; LongMemEval-S
+/// any@1 83.4 % -> 85.8 %, all@10 88.2 % -> 90.0 %; PersonaMem-32k all@10
+/// 76.6 % -> 78.1 %. Thresholds compared on LoCoMo: a stem of 3 or a word
+/// of 6 gains less, a word of 4 gains within 0.5 point of this. Searching
+/// the exact word as well as its prefix gains more on LoCoMo (any@1
+/// 71.3 %) but loses on PersonaMem (all@10 74.5 %), so it is not done.
+pub(crate) fn sanitize_fts_query_any_inflected(query: &str) -> String {
+    quoted_fts_tokens(query)
+        .into_iter()
+        .map(|quoted| {
+            let word = quoted.trim_matches(|c: char| !c.is_alphanumeric());
+            match inflection_prefix(word) {
+                Some(prefix) => format!("\"{prefix}\"*"),
+                None => quoted,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 /// Function words dropped from a natural-language query before an OR-joined
 /// concept search (English and French, lowercase). With OR semantics a single
 /// "the" or "is" would otherwise match nearly every concept definition.

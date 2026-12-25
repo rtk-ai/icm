@@ -89,8 +89,9 @@ enabled = true
 # Minimum keyword score to keep a fact
 min_score = 2.0
 
-# Maximum facts per extraction pass
-max_facts = 20
+# Maximum facts per extraction pass. 30 keeps every fact of a dense 5 KB
+# document that 20 cut short; higher adds little but noise from tool output.
+max_facts = 30
 
 # Extract every N PostToolUse hook fires (i.e. every N tool calls in a
 # Claude Code / Gemini / Codex / Copilot session). Lower = more

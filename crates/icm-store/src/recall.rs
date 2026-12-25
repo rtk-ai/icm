@@ -561,9 +561,9 @@ fn substring_words(query: &str) -> Vec<String> {
 /// `hangul_only`, only the words with Hangul are searched, still ordered by
 /// every query word they contain: the other words had the lexical index.
 ///
-/// The lexical index matches whole words and does not stem, so without a
+/// The lexical index matches a word or the start of one, so without a
 /// vector arm "deploy" finds nothing in a store that only says
-/// "deployment". The legacy paths fell back to this same `LIKE` search;
+/// "redeployment". The legacy paths fell back to this same `LIKE` search;
 /// here the matches are ordered by how many query words they contain
 /// (then by weight, the store's order) and carry a score of 0. A failed
 /// search is an empty list, like any other no-match.
@@ -1711,14 +1711,14 @@ mod pipeline_tests {
         assert_eq!(out.hits.len(), 120);
     }
 
-    /// The lexical index matches whole words: without a vector arm, a
-    /// query word that is only part of a stored word used to find nothing
-    /// on v2 where the legacy keyword fallback found it.
+    /// The lexical index matches a word or the start of one: without a
+    /// vector arm, a query word that sits inside a stored word used to
+    /// find nothing on v2 where the legacy keyword fallback found it.
     #[test]
     fn substring_fallback_when_no_arm_matches() {
         let s = store();
-        let both = add(&s, "notes", "the deployment broke the workers", None);
-        let one = add(&s, "notes", "deployment checklist", None);
+        let both = add(&s, "notes", "the redeployment broke the coworkers", None);
+        let one = add(&s, "notes", "redeployment checklist", None);
         add(&s, "notes", "grocery list", None);
 
         let out = run(&s, None, &request("deploy worker")).unwrap();
@@ -1798,7 +1798,7 @@ mod pipeline_tests {
     fn korean_fusion_does_not_widen_latin_words() {
         let s = store();
         let exact = add(&s, "notes", "deploy checklist", None);
-        add(&s, "notes", "deployment broke", None);
+        add(&s, "notes", "redeployment broke", None);
         add(&s, "ko-fixture", "회의는 내일입니다", None);
 
         let out = run(&s, None, &request("deploy 사건")).unwrap();
@@ -1834,7 +1834,7 @@ mod pipeline_tests {
     fn substring_fallback_is_not_used_when_the_index_matches() {
         let s = store();
         let exact = add(&s, "notes", "deploy checklist", None);
-        add(&s, "notes", "deployment broke", None);
+        add(&s, "notes", "redeployment broke", None);
 
         let out = run(&s, None, &request("deploy")).unwrap();
         assert_eq!(out.hits.len(), 1);

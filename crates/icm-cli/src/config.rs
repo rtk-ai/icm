@@ -170,14 +170,41 @@ pub struct MemoryConfig {
 pub struct EmbeddingsConfig {
     /// Enable embeddings (set to false to skip model download entirely).
     pub enabled: bool,
-    /// Model identifier (fastembed model_code, e.g. "intfloat/multilingual-e5-small").
+    /// Where embeddings come from: `fastembed` (default — the in-process ONNX
+    /// model) or `http` (an OpenAI-compatible `/v1/embeddings` endpoint, e.g. a
+    /// local oMLX server).
+    pub provider: String,
+    /// Model identifier: a fastembed model_code for `fastembed`
+    /// (e.g. "intfloat/multilingual-e5-small"), or the name the endpoint
+    /// expects for `http` (e.g. "bge-m3-mlx-8bit").
     pub model: String,
+    /// Base URL of the endpoint for `provider = "http"`, with or without the
+    /// trailing `/v1` or `/embeddings` (e.g. "http://127.0.0.1:4242/v1").
+    pub api_url: String,
+    /// Bearer token sent to the endpoint when non-empty.
+    pub api_key: String,
+    /// Vector dimension the endpoint returns. 0 = probe the endpoint once (the
+    /// first embedding call records the size).
+    pub dims: usize,
+    /// Prefix applied to queries before embedding (instruction-tuned models).
+    pub query_prefix: String,
+    /// Prefix applied to stored text before embedding.
+    pub passage_prefix: String,
+    /// Endpoint timeout in milliseconds (0 = 10 seconds).
+    pub timeout_ms: u64,
 }
 
 impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            provider: "fastembed".into(),
+            api_url: String::new(),
+            api_key: String::new(),
+            dims: 0,
+            query_prefix: String::new(),
+            passage_prefix: String::new(),
+            timeout_ms: 10_000,
             // Single source of truth: `icm_core::fastembed_embedder`'s
             // `DEFAULT_MODEL`. This used to be a separately hardcoded
             // string here — the two drifted (this one kept pointing at

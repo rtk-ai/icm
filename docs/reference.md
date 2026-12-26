@@ -28,13 +28,14 @@ Re-run the install command to upgrade to the latest release. To pin a version, p
 
 `icm upgrade` tells you whether a newer release exists; `icm upgrade --apply` downloads it, checks its SHA256 against the release's `checksums.txt`, runs the new binary once, and only then swaps it in (Linux and macOS; with Homebrew use `brew upgrade icm`, on Windows run the installer again).
 
-icm can also do this on its own. It is **off by default**: until you turn it on, no icm command looks for a release by itself.
+icm can also do this on its own. It is **off until you say yes**: icm asks once, in `icm init` or before the first command you type in a terminal, and writes your answer to the config file. A yes turns on `apply` (`notify` where icm does not replace its own binary, see below); a no writes `off`. Hooks, `icm serve`, pipes, scripts and CI are never asked, and until the question is answered no icm command looks for a release by itself.
 
 ```toml
 # config.toml (`icm config` prints its path)
 [update]
 auto = "notify"            # "off" (default) | "notify" | "apply"
 check_interval_hours = 24
+asked = true               # written with your answer; the question is not asked again
 ```
 
 | `auto` | What happens |
@@ -47,7 +48,7 @@ check_interval_hours = 24
 - Hooks and `icm serve` never print anything about updates: nothing reaches the agent's context or the MCP stream.
 - `apply` only replaces a binary put there by `install.sh` or unpacked by hand. With Homebrew, a system package (`.deb`, `.rpm`), a source build (`cargo`, Nix) or on Windows it behaves like `notify` and tells you how to update.
 - `apply` installs every release, including one with breaking changes. A running `icm serve` keeps the version it started with until it is restarted.
-- `ICM_AUTO_UPDATE=off|notify|apply` overrides the config file. The setting is read from your user config only, never from a project's `.icm/`.
+- `ICM_AUTO_UPDATE=off|notify|apply` overrides the config file, and the question is not asked while it is set. A mode you wrote in the config file yourself is not questioned either. The setting is read from your user config only, never from a project's `.icm/`.
 - `icm config` shows the mode in force, the last check and how it ended.
 
 ### Semantic search runtime

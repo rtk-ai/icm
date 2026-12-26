@@ -243,7 +243,12 @@ include_preferences = true
 [update]
 # Automatic update. Read from this file only, never from a project's .icm/.
 #
-#   "off"    (default) icm never looks for a newer release on its own.
+# icm asks once, on a terminal (`icm init`, or the first command you type),
+# whether to turn it on, and writes the answer here with `asked = true`.
+# Hooks, `icm serve`, pipes and CI are never asked.
+#
+#   "off"    (default, and a "no") icm never looks for a newer release on
+#            its own.
 #   "notify" at most once per interval, a background process asks GitHub for
 #            the latest release; a terminal is told when a newer one exists.
 #   "apply"  same, and the newer release is installed, with the checks of

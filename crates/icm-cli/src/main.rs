@@ -2556,18 +2556,26 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    let cfg = config::load_config()?;
+    let mut cfg = config::load_config()?;
     extract::set_limits(cfg.extraction.min_score, cfg.extraction.max_facts);
 
-    // Automatic update (`[update] auto`, off by default): show the pending
-    // line and start the background check when one is due. `upgrade` is the
-    // user (or that check) dealing with updates already.
+    // Automatic update (`[update] auto`, off until the user says yes): show
+    // the pending line and start the background check when one is due.
+    // `upgrade` is the user (or that check) dealing with updates already.
     match &cli.command {
         Commands::Upgrade { .. } => {}
         Commands::Hook { .. } | Commands::Serve { .. } => {
             auto_update::on_command(&cfg.update, auto_update::Caller::Program);
         }
-        _ => auto_update::on_command(&cfg.update, auto_update::Caller::Person),
+        // `init` asks the one-time question in its guided setup.
+        Commands::Init { .. } => {
+            auto_update::on_command(&cfg.update, auto_update::Caller::Person);
+        }
+        _ => {
+            // Asked once, of a person at a terminal, until answered.
+            auto_update::ask_once(&mut cfg.update);
+            auto_update::on_command(&cfg.update, auto_update::Caller::Person);
+        }
     }
 
     #[cfg(feature = "http-api")]

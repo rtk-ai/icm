@@ -1,7 +1,9 @@
 //! Automatic update: look for a newer release in the background and, when
 //! the user asked for it, install it.
 //!
-//! Off by default. With `[update] auto = "off"` (the default) nothing in
+//! Off until the user says yes. icm asks once, on a terminal (`icm init`,
+//! or the first command typed by a person), and records the answer. With
+//! `[update] auto = "off"` (the default, and what a "no" writes) nothing in
 //! this module contacts the network, reads or writes a file, or starts a
 //! process.
 //!
@@ -24,7 +26,7 @@
 //! but that one line: what gets installed is decided by the background
 //! process from GitHub's answer, never from the file.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,6 +93,135 @@ fn resolve_mode(cfg: &UpdateConfig, env: Option<&str>) -> (Mode, Option<String>)
 
 fn current_mode(cfg: &UpdateConfig) -> (Mode, Option<String>) {
     resolve_mode(cfg, std::env::var(ENV_MODE).ok().as_deref())
+}
+
+/// True while the user has chosen nothing yet: the question was never
+/// answered, the config file still says off, and no environment variable
+/// decides. Anything the user wrote, even a value that is not a mode, is a
+/// choice and is not questioned.
+fn question_is_owed(cfg: &UpdateConfig, env: Option<&str>) -> bool {
+    !cfg.asked && env.is_none() && Mode::parse(&cfg.auto) == Some(Mode::Off)
+}
+
+/// What a yes or a no to the one-time question turns on. A yes installs
+/// new releases only where icm owns the binary; anywhere else it is told
+/// about them, since nothing would be installed.
+fn mode_for_answer(yes: bool, kind: InstallKind, windows: bool) -> Mode {
+    match (yes, auto_apply_refusal(kind, windows)) {
+        (false, _) => Mode::Off,
+        (true, None) => Mode::Apply,
+        (true, Some(_)) => Mode::Notify,
+    }
+}
+
+/// The one-time question, saying what a yes does on this installation and
+/// what it costs: the request icm would start making.
+fn question(kind: InstallKind, windows: bool) -> String {
+    const COST: &str = "one anonymous request a day to api.github.com";
+    match auto_apply_refusal(kind, windows) {
+        None => format!(
+            "Keep icm up to date automatically? New releases are checked \
+             (SHA256) and installed; {COST}. [Y/n]: "
+        ),
+        Some(why) => format!(
+            "Tell you when a new icm release is out? Nothing is installed \
+             for you ({why}); {COST}. [Y/n]: "
+        ),
+    }
+}
+
+/// Ask the one-time question on `out`, read the answer from `input` and
+/// hand the mode it means to `record`. Enter means yes. An answer that is
+/// neither yes nor no, or no answer at all, records nothing: the question
+/// is asked again another time, and automatic update stays off meanwhile.
+/// `indent` starts each line written.
+fn ask<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    indent: &str,
+    kind: InstallKind,
+    windows: bool,
+    record: impl FnOnce(Mode) -> Result<PathBuf>,
+) -> Result<Option<Mode>> {
+    write!(out, "{indent}{}", question(kind, windows))?;
+    out.flush()?;
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        writeln!(out)?;
+        return Ok(None);
+    }
+    let yes = match line.trim().to_ascii_lowercase().as_str() {
+        "" | "y" | "yes" => true,
+        "n" | "no" => false,
+        _ => {
+            writeln!(
+                out,
+                "{indent}Not understood: automatic update stays off, icm will ask again."
+            )?;
+            return Ok(None);
+        }
+    };
+    let mode = mode_for_answer(yes, kind, windows);
+    let path = record(mode)?;
+    writeln!(
+        out,
+        "{indent}[config] [update] auto = \"{}\" ({}); change it there any time.",
+        mode.as_str(),
+        path.display()
+    )?;
+    Ok(Some(mode))
+}
+
+/// Write the answer to the user's config file, with the mark that keeps the
+/// question from being asked again.
+fn record_answer(mode: Mode) -> Result<PathBuf> {
+    let value = format!("\"{}\"", mode.as_str());
+    crate::config::set_user_config_value("update", "auto", &value)?;
+    crate::config::set_user_config_value("update", "asked", "true")
+}
+
+/// Ask the one-time question on the terminal when it is still owed, and
+/// record the answer. The caller has checked that a person is there to
+/// answer. Returns the mode recorded, if any. `indent` starts each line.
+pub(crate) fn ask_if_owed(cfg: &UpdateConfig, indent: &str) -> Result<Option<Mode>> {
+    if !question_is_owed(cfg, std::env::var(ENV_MODE).ok().as_deref()) {
+        return Ok(None);
+    }
+    let kind = std::env::current_exe()
+        .map(|exe| upgrade::install_kind(&exe))
+        .unwrap_or(InstallKind::Standalone);
+    ask(
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+        indent,
+        kind,
+        cfg!(windows),
+        record_answer,
+    )
+}
+
+/// Ask the one-time question before a command typed by a person: stdin,
+/// stdout and stderr are all terminals, and this is neither a CI run nor a
+/// worker started by icm. Never fails the command it runs in. `cfg` is
+/// updated so the answer applies from this command on.
+pub(crate) fn ask_once(cfg: &mut UpdateConfig) {
+    use std::io::IsTerminal;
+    if std::env::var_os("CI").is_some()
+        || std::env::var_os("ICM_WORKER").is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        return;
+    }
+    match ask_if_owed(cfg, "") {
+        Ok(Some(mode)) => {
+            cfg.auto = mode.as_str().into();
+            cfg.asked = true;
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: the answer could not be saved: {e:#}"),
+    }
 }
 
 fn interval_secs(cfg: &UpdateConfig) -> u64 {
@@ -506,6 +637,90 @@ mod tests {
         UpdateConfig {
             auto: auto.into(),
             check_interval_hours: 24,
+            asked: false,
+        }
+    }
+
+    #[test]
+    fn the_question_is_owed_only_while_nothing_was_chosen() {
+        assert!(question_is_owed(&cfg("off"), None));
+        // Answered once, whatever the answer.
+        let mut answered = cfg("off");
+        answered.asked = true;
+        assert!(!question_is_owed(&answered, None));
+        // A mode written by hand, or a value that is not one.
+        assert!(!question_is_owed(&cfg("notify"), None));
+        assert!(!question_is_owed(&cfg("apply"), None));
+        assert!(!question_is_owed(&cfg("yes"), None));
+        // The environment decides.
+        assert!(!question_is_owed(&cfg("off"), Some("off")));
+    }
+
+    #[test]
+    fn a_yes_installs_only_where_icm_owns_the_binary() {
+        let yes = |kind, windows| mode_for_answer(true, kind, windows);
+        assert_eq!(yes(InstallKind::Standalone, false), Mode::Apply);
+        assert_eq!(yes(InstallKind::Homebrew, false), Mode::Notify);
+        assert_eq!(yes(InstallKind::SystemPackage, false), Mode::Notify);
+        assert_eq!(yes(InstallKind::SourceBuild, false), Mode::Notify);
+        assert_eq!(yes(InstallKind::Standalone, true), Mode::Notify);
+        for kind in [InstallKind::Standalone, InstallKind::Homebrew] {
+            assert_eq!(mode_for_answer(false, kind, false), Mode::Off);
+        }
+    }
+
+    /// Run the question on `typed` and return what was recorded, what the
+    /// call returned and what was printed.
+    fn asked(typed: &str, kind: InstallKind) -> (Option<Mode>, Option<Mode>, String) {
+        let mut recorded = None;
+        let mut out = Vec::new();
+        let answer = ask(&mut typed.as_bytes(), &mut out, "", kind, false, |mode| {
+            recorded = Some(mode);
+            Ok(PathBuf::from("config.toml"))
+        })
+        .unwrap();
+        (recorded, answer, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn enter_or_yes_turns_automatic_update_on() {
+        for typed in ["\n", "y\n", "YES\n", "  yes  \n"] {
+            let (recorded, answer, out) = asked(typed, InstallKind::Standalone);
+            assert_eq!(recorded, Some(Mode::Apply), "{typed:?}");
+            assert_eq!(answer, Some(Mode::Apply));
+            assert!(out.contains("auto = \"apply\""), "{out}");
+        }
+        // Where nothing can be installed, a yes asks to be told.
+        let (recorded, _, out) = asked("\n", InstallKind::Homebrew);
+        assert_eq!(recorded, Some(Mode::Notify));
+        assert!(out.contains("installed with Homebrew"), "{out}");
+    }
+
+    #[test]
+    fn a_no_is_recorded_as_off() {
+        for typed in ["n\n", "No\n"] {
+            let (recorded, answer, _) = asked(typed, InstallKind::Standalone);
+            assert_eq!(recorded, Some(Mode::Off), "{typed:?}");
+            assert_eq!(answer, Some(Mode::Off));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_none_records_nothing() {
+        // Not understood, and no answer at all (end of input).
+        for typed in ["maybe\n", "3\n", ""] {
+            let (recorded, answer, _) = asked(typed, InstallKind::Standalone);
+            assert_eq!(recorded, None, "{typed:?}");
+            assert_eq!(answer, None);
+        }
+    }
+
+    #[test]
+    fn the_question_says_what_a_yes_costs() {
+        for kind in [InstallKind::Standalone, InstallKind::Homebrew] {
+            let text = question(kind, false);
+            assert!(text.contains("api.github.com"), "{text}");
+            assert!(text.ends_with("[Y/n]: "), "{text}");
         }
     }
 

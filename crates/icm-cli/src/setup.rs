@@ -16,19 +16,6 @@ pub fn should_prompt(no_prompt: bool) -> bool {
     !no_prompt && io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-/// Parse an auto-update menu choice.
-///
-/// Accepts `""` (default `off`), `"1"` / `"off"`, `"2"` / `"notify"`,
-/// `"3"` / `"apply"`.
-pub fn parse_update_choice(input: &str) -> Option<&'static str> {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "" | "1" | "off" => Some("off"),
-        "2" | "notify" => Some("notify"),
-        "3" | "apply" => Some("apply"),
-        _ => None,
-    }
-}
-
 /// Parse a yes/no response with a fallback default for empty input.
 pub fn parse_yes_no(input: &str, default: bool) -> Option<bool> {
     match input.trim().to_ascii_lowercase().as_str() {
@@ -146,28 +133,10 @@ pub fn run_guided_setup(cfg: &Config, no_prompt: bool) -> Result<()> {
         }
     }
 
-    // 2. Auto-update preference.
-    let update_prompt = "  Auto-update mode [1] off (default)  [2] notify  [3] apply: ";
-    if let Ok(Some(line)) = read_prompt_line(update_prompt) {
-        match parse_update_choice(&line) {
-            Some(mode) => {
-                let path = config::set_user_config_value("update", "auto", &format!("\"{mode}\""))?;
-                writeln!(
-                    stderr,
-                    "  [config] [update] auto = \"{mode}\" ({})",
-                    path.display()
-                )?;
-            }
-            None => {
-                writeln!(
-                    stderr,
-                    "  [config] unrecognized choice; keeping [update] auto unchanged"
-                )?;
-            }
-        }
-    }
+    // 2. Automatic update: one yes/no question, only while never answered.
+    crate::auto_update::ask_if_owed(&cfg.update, "  ")?;
 
-    // 2. Telemetry preference (only prompt when never answered before).
+    // 3. Telemetry preference (only prompt when never answered before).
     if cfg.telemetry.consent_given.is_none() {
         let telemetry_prompt = "  Enable anonymous telemetry? [y/N]: ";
         if let Ok(Some(line)) = read_prompt_line(telemetry_prompt) {
@@ -198,21 +167,6 @@ pub fn run_guided_setup(cfg: &Config, no_prompt: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_update_choice_accepts_numbers_names_and_default() {
-        assert_eq!(parse_update_choice(""), Some("off"));
-        assert_eq!(parse_update_choice("  \n"), Some("off"));
-        assert_eq!(parse_update_choice("1"), Some("off"));
-        assert_eq!(parse_update_choice("off"), Some("off"));
-        assert_eq!(parse_update_choice("OFF"), Some("off"));
-        assert_eq!(parse_update_choice("2"), Some("notify"));
-        assert_eq!(parse_update_choice("notify"), Some("notify"));
-        assert_eq!(parse_update_choice("3"), Some("apply"));
-        assert_eq!(parse_update_choice("APPLY"), Some("apply"));
-        assert_eq!(parse_update_choice("4"), None);
-        assert_eq!(parse_update_choice("auto"), None);
-    }
 
     #[test]
     fn parse_yes_no_handles_default_and_variants() {

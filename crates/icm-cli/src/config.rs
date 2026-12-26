@@ -95,6 +95,9 @@ pub struct UpdateConfig {
     pub auto: String,
     /// Hours between two background checks. 0 means the default, 24.
     pub check_interval_hours: u64,
+    /// True once the user answered the one-time question about automatic
+    /// update. icm writes it with the answer and never asks again.
+    pub asked: bool,
 }
 
 impl Default for UpdateConfig {
@@ -102,6 +105,7 @@ impl Default for UpdateConfig {
         Self {
             auto: "off".into(),
             check_interval_hours: 24,
+            asked: false,
         }
     }
 }

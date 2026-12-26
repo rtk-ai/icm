@@ -41,6 +41,42 @@ fn test_sanitize_fts_query_any() {
     );
 }
 
+/// The ranked lexical arm searches each content word as a prefix of its
+/// stem, since the index does not stem; short words, function words and
+/// anything that is not a plain word stay exact.
+#[test]
+fn test_sanitize_fts_query_any_inflected() {
+    // A suffix is cut, and an uninflected word is a prefix too.
+    assert_eq!(
+        sanitize_fts_query_any_inflected("deployed implementations"),
+        "\"deploy\"* OR \"implementation\"*"
+    );
+    assert_eq!(
+        sanitize_fts_query_any_inflected("deploy companies running"),
+        "\"deploy\"* OR \"compan\"* OR \"runn\"*"
+    );
+    // Case is kept, punctuation around the word is not.
+    assert_eq!(sanitize_fts_query_any_inflected("Hikes?"), "\"Hike\"*");
+    // A stem under four letters is not searched; nor is a short word.
+    assert_eq!(
+        sanitize_fts_query_any_inflected("uses bus port"),
+        "\"uses\" OR \"bus\" OR \"port\""
+    );
+    // Function words stay exact, whatever their length.
+    assert_eq!(
+        sanitize_fts_query_any_inflected("which there"),
+        "\"which\" OR \"there\""
+    );
+    // Numbers, identifiers and other scripts stay exact.
+    assert_eq!(
+        sanitize_fts_query_any_inflected("2023 v2beta 사건은"),
+        "\"2023\" OR \"v2beta\" OR \"사건은\""
+    );
+    // Accented Latin words are words.
+    assert_eq!(sanitize_fts_query_any_inflected("résolues"), "\"résolu\"*");
+    assert_eq!(sanitize_fts_query_any_inflected(""), "");
+}
+
 /// Concept ranking ORs the query words, so stop words and one-letter tokens
 /// must go: otherwise "what is the ..." matches every concept on "the".
 #[test]

@@ -654,11 +654,16 @@ impl Summarizer for OllamaSummarizer {
         if suppress_think {
             body["think"] = serde_json::Value::Bool(false);
         }
-        let resp: OllamaResponse = ureq::post(&url)
-            .timeout(req.timeout)
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(req.timeout))
+            .build()
+            .new_agent();
+        let resp: OllamaResponse = agent
+            .post(&url)
             .send_json(body)
             .with_context(|| format!("ollama request to {url} failed (model={model})"))?
-            .into_json()
+            .body_mut()
+            .read_json()
             .with_context(|| {
                 format!(
                     "decoding ollama response (model={model}, host={})",

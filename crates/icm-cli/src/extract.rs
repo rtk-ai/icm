@@ -141,6 +141,41 @@ pub fn extract_and_store_with_embedder(
     Ok(stored)
 }
 
+/// Candidate fact produced by the semantic/keyword pipeline without storing.
+pub(crate) struct CandidateFact {
+    pub(crate) topic: String,
+    pub(crate) content: String,
+    pub(crate) importance: Importance,
+    pub(crate) keyword: Option<String>,
+}
+
+/// Score text with the same pipeline as [`extract_and_store_with_embedder`],
+/// returning candidate facts so callers (such as `extract-pending`) can
+/// validate each line and attach provenance before storing.
+pub(crate) fn extract_candidate_facts(
+    text: &str,
+    project: &str,
+    embedder: Option<&dyn Embedder>,
+) -> Vec<CandidateFact> {
+    let facts: Vec<ScoredFact> = match embedder {
+        Some(emb) => match SemanticScorer::new(emb) {
+            Ok(scorer) => extract_facts_semantic(text, project, emb, &scorer)
+                .unwrap_or_else(|_| extract_facts_with_kind(text, project)),
+            Err(_) => extract_facts_with_kind(text, project),
+        },
+        None => extract_facts_with_kind(text, project),
+    };
+    facts
+        .into_iter()
+        .map(|(topic, content, importance, kind)| CandidateFact {
+            topic,
+            content,
+            importance,
+            keyword: kind.map(|k| k.as_tag().to_string()),
+        })
+        .collect()
+}
+
 /// Adapter that wraps `extract_facts` so its output shape matches
 /// the semantic path: `(topic, content, importance, Option<AnchorKind>)`.
 fn extract_facts_with_kind(text: &str, project: &str) -> Vec<ScoredFact> {
@@ -208,7 +243,7 @@ fn extract_facts_semantic(
 /// Clamp `value` to at most `cap`. `Importance` doesn't derive `Ord` (it
 /// would imply a numeric ranking that's not meaningful in all contexts),
 /// so map locally to a partial order: Critical > High > Medium > Low.
-fn cap_importance(value: Importance, cap: Importance) -> Importance {
+pub(crate) fn cap_importance(value: Importance, cap: Importance) -> Importance {
     let rank = |i: Importance| match i {
         Importance::Critical => 4,
         Importance::High => 3,
@@ -289,20 +324,25 @@ pub fn recall_memories_from_server(
         "limit": limit,
         "read_only": true,
     });
-    let mut request = ureq::post(&endpoint).timeout(timeout);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
+    let mut request = agent.post(&endpoint);
     if let Some(token) = token {
-        request = request.set("authorization", &format!("Bearer {token}"));
+        request = request.header("authorization", &format!("Bearer {token}"));
     }
     // Each failure falls back to local recall; log it so a down server or a
     // rejected token has a visible cause.
-    let response = request
+    let mut response = request
         .send_json(body)
         .inspect_err(
             |e| tracing::warn!(error = %e, "recall server request failed; local recall used"),
         )
         .ok()?;
     let text = response
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .inspect_err(
             |e| tracing::warn!(error = %e, "recall server reply unreadable; local recall used"),
         )

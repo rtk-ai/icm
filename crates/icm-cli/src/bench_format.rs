@@ -177,16 +177,24 @@ fn count_tokens_anthropic(api_key: &str, model: &str, content: &str) -> Result<u
         "messages": [{"role": "user", "content": content}],
     });
 
-    let resp = ureq::post("https://api.anthropic.com/v1/messages/count_tokens")
-        .set("x-api-key", api_key)
-        .set("anthropic-version", "2023-06-01")
-        .set("content-type", "application/json")
-        .timeout(std::time::Duration::from_secs(15))
-        .send_string(&body.to_string())
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post("https://api.anthropic.com/v1/messages/count_tokens")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .send(body.to_string())
         .context("count_tokens request failed")?;
 
-    let status = resp.status();
-    let text = resp.into_string().context("read count_tokens response")?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .context("read count_tokens response")?;
     if status != 200 {
         anyhow::bail!("count_tokens HTTP {}: {}", status, text);
     }

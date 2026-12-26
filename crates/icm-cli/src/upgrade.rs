@@ -110,23 +110,27 @@ impl Release {
 /// call instead of holding it open, which matters most to the background
 /// check, where nobody is there to interrupt it.
 fn http() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(60))
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(60)))
         .build()
+        .new_agent()
 }
 
 /// Fetch the latest release from the GitHub API.
 pub(crate) fn latest_release() -> Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = http()
+    let mut resp = http()
         .get(&url)
-        .set("User-Agent", "icm-upgrader")
-        .set("Accept", "application/vnd.github+json")
+        .header("User-Agent", "icm-upgrader")
+        .header("Accept", "application/vnd.github+json")
         .call()
         .context("failed to fetch latest release")?;
 
-    let json: serde_json::Value = resp.into_json().context("invalid API response")?;
+    let json: serde_json::Value = resp
+        .body_mut()
+        .read_json()
+        .context("invalid API response")?;
     let tag = json
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -136,14 +140,15 @@ pub(crate) fn latest_release() -> Result<Release> {
 
 /// Download a URL to a byte vector with size tracking.
 fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    let resp = http()
+    let mut resp = http()
         .get(url)
-        .set("User-Agent", "icm-upgrader")
+        .header("User-Agent", "icm-upgrader")
         .call()
         .with_context(|| format!("failed to download {url}"))?;
 
     let mut buf = Vec::new();
-    resp.into_reader()
+    resp.body_mut()
+        .as_reader()
         .read_to_end(&mut buf)
         .context("failed to read response body")?;
     Ok(buf)

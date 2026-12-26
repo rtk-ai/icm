@@ -169,9 +169,13 @@ pub enum MemorySource {
     /// Distilled by `extract-pending` from queued captures of `project`:
     /// `tool` names what was captured (`Bash`, `Read`, … or `conversation`
     /// for a conversation excerpt), several joined by `,`.
+    /// `pending_ids` records the `pending_extractions.id` rows that
+    /// produced the memory so a run can be traced or undone.
     Extracted {
         tool: String,
         project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_ids: Vec<String>,
     },
     Manual,
 }
@@ -181,7 +185,7 @@ impl fmt::Display for MemorySource {
         match self {
             Self::ClaudeCode { session_id, .. } => write!(f, "claude-code:{session_id}"),
             Self::Conversation { thread_id } => write!(f, "conversation:{thread_id}"),
-            Self::Extracted { tool, project } => write!(f, "extracted:{project}:{tool}"),
+            Self::Extracted { tool, project, .. } => write!(f, "extracted:{project}:{tool}"),
             Self::Manual => write!(f, "manual"),
         }
     }

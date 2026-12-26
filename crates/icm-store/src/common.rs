@@ -104,3 +104,14 @@ pub struct TopicMergeStats {
     /// Memories in the target topic after the operation.
     pub target_after: usize,
 }
+
+/// Outcome of pruning old transcript messages (`icm transcript prune`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranscriptPruneStats {
+    /// Messages older than the cutoff that were deleted (or would be deleted
+    /// when `dry_run` is true).
+    pub messages_deleted: usize,
+    /// Sessions left with no messages that were deleted (or would be deleted
+    /// when `dry_run` is true).
+    pub sessions_deleted: usize,
+}

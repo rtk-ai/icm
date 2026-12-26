@@ -178,24 +178,27 @@ const RANGE_BLOCK: u64 = 1 << 20;
 /// size of the resource, parsed from `Content-Range`. Fails if the server
 /// ignores the range: downloading the whole ~150 MB package is not an option.
 fn http_range(url: &str, start: u64, end: u64) -> Result<(Vec<u8>, u64)> {
-    let resp = ureq::get(url)
-        .set("User-Agent", USER_AGENT)
-        .set("Range", &format!("bytes={start}-{end}"))
+    let mut resp = ureq::get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Range", &format!("bytes={start}-{end}"))
         .call()
         .with_context(|| format!("failed to download {url}"))?;
-    if resp.status() != 206 {
+    if resp.status().as_u16() != 206 {
         bail!(
             "{url} answered {} instead of 206 Partial Content: byte ranges unsupported",
-            resp.status()
+            resp.status().as_u16()
         );
     }
     let total = resp
-        .header("Content-Range")
+        .headers()
+        .get("Content-Range")
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.rsplit('/').next())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .ok_or_else(|| anyhow!("{url}: missing or invalid Content-Range header"))?;
     let mut buf = Vec::new();
-    resp.into_reader()
+    resp.body_mut()
+        .as_reader()
         .read_to_end(&mut buf)
         .context("failed to read download body")?;
     Ok((buf, total))

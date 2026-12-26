@@ -654,50 +654,141 @@ impl MemoirStore for SqliteStore {
         concept_id: &str,
         depth: usize,
     ) -> IcmResult<(Vec<Concept>, Vec<ConceptLink>)> {
+        const CHUNK_SIZE: usize = 500;
+
         let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
         let mut concepts = Vec::new();
         let mut links = Vec::new();
 
         // Seed with the root concept
-        if let Some(root) = self.get_concept(concept_id)? {
-            visited.insert(root.id.clone());
-            queue.push_back((root.id.clone(), 0));
+        let mut frontier = if let Some(root) = self.get_concept(concept_id)? {
+            let root_id = root.id.clone();
+            visited.insert(root_id.clone());
             concepts.push(root);
+            vec![root_id]
         } else {
             return Err(IcmError::NotFound(concept_id.to_string()));
-        }
+        };
 
-        while let Some((current_id, current_depth)) = queue.pop_front() {
-            if current_depth >= depth {
-                continue;
+        for _ in 0..depth {
+            if frontier.is_empty() {
+                break;
             }
 
-            // Outgoing links
-            let outgoing = self.get_links_from(&current_id)?;
-            for link in outgoing {
-                if !visited.contains(&link.target_id)
-                    && let Some(c) = self.get_concept(&link.target_id)?
-                {
-                    visited.insert(c.id.clone());
-                    queue.push_back((c.id.clone(), current_depth + 1));
-                    concepts.push(c);
+            // Batch outgoing links for the current BFS frontier.
+            let mut outgoing_by_src: HashMap<String, Vec<ConceptLink>> = HashMap::new();
+            for chunk in frontier.chunks(CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT {LINK_COLS} FROM concept_links \
+                     WHERE source_id IN ({placeholders}) AND invalidated_at IS NULL"
+                );
+                let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_link)
+                    .map_err(db_err)?;
+                for link in collect_rows(rows)? {
+                    outgoing_by_src
+                        .entry(link.source_id.clone())
+                        .or_default()
+                        .push(link);
                 }
-                links.push(link);
             }
 
-            // Incoming links
-            let incoming = self.get_links_to(&current_id)?;
-            for link in incoming {
-                if !visited.contains(&link.source_id)
-                    && let Some(c) = self.get_concept(&link.source_id)?
-                {
-                    visited.insert(c.id.clone());
-                    queue.push_back((c.id.clone(), current_depth + 1));
-                    concepts.push(c);
+            // Batch incoming links for the current BFS frontier.
+            let mut incoming_by_dst: HashMap<String, Vec<ConceptLink>> = HashMap::new();
+            for chunk in frontier.chunks(CHUNK_SIZE) {
+                let placeholders = std::iter::repeat_n("?", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT {LINK_COLS} FROM concept_links \
+                     WHERE target_id IN ({placeholders}) AND invalidated_at IS NULL"
+                );
+                let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_link)
+                    .map_err(db_err)?;
+                for link in collect_rows(rows)? {
+                    incoming_by_dst
+                        .entry(link.target_id.clone())
+                        .or_default()
+                        .push(link);
                 }
-                links.push(link);
             }
+
+            // Collect all unvisited neighbor concept IDs across this frontier.
+            let mut to_fetch_set: HashSet<String> = HashSet::new();
+            for id in &frontier {
+                if let Some(out) = outgoing_by_src.get(id) {
+                    for link in out {
+                        if !visited.contains(&link.target_id) {
+                            to_fetch_set.insert(link.target_id.clone());
+                        }
+                    }
+                }
+                if let Some(inc) = incoming_by_dst.get(id) {
+                    for link in inc {
+                        if !visited.contains(&link.source_id) {
+                            to_fetch_set.insert(link.source_id.clone());
+                        }
+                    }
+                }
+            }
+
+            // Batch fetch candidate neighbor concepts.
+            let mut concept_map: HashMap<String, Concept> =
+                HashMap::with_capacity(to_fetch_set.len());
+            if !to_fetch_set.is_empty() {
+                let to_fetch: Vec<String> = to_fetch_set.into_iter().collect();
+                for chunk in to_fetch.chunks(CHUNK_SIZE) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql =
+                        format!("SELECT {CONCEPT_COLS} FROM concepts WHERE id IN ({placeholders})");
+                    let mut stmt = self.conn.prepare(&sql).map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(chunk.iter()), row_to_concept)
+                        .map_err(db_err)?;
+                    for c in collect_rows(rows)? {
+                        concept_map.insert(c.id.clone(), c);
+                    }
+                }
+            }
+
+            // Replay exact per-node BFS order (outgoing then incoming).
+            let mut next_frontier = Vec::new();
+            for current_id in frontier {
+                if let Some(outgoing) = outgoing_by_src.remove(&current_id) {
+                    for link in outgoing {
+                        if !visited.contains(&link.target_id)
+                            && let Some(c) = concept_map.remove(&link.target_id)
+                        {
+                            visited.insert(c.id.clone());
+                            next_frontier.push(c.id.clone());
+                            concepts.push(c);
+                        }
+                        links.push(link);
+                    }
+                }
+                if let Some(incoming) = incoming_by_dst.remove(&current_id) {
+                    for link in incoming {
+                        if !visited.contains(&link.source_id)
+                            && let Some(c) = concept_map.remove(&link.source_id)
+                        {
+                            visited.insert(c.id.clone());
+                            next_frontier.push(c.id.clone());
+                            concepts.push(c);
+                        }
+                        links.push(link);
+                    }
+                }
+            }
+
+            frontier = next_frontier;
         }
 
         Ok((concepts, links))

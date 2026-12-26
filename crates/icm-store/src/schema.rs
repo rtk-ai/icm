@@ -156,7 +156,7 @@ fn init_db(conn: &Connection) -> Result<(), IcmError> {
 /// the migrations, so a step added without a bump never reaches existing
 /// databases. `schema_fingerprint_is_paired_with_schema_version` fails
 /// when the schema objects change and this constant does not.
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 
 /// True when the database already carries the schema this binary would
 /// produce, so the migrations can be skipped. Reads only.
@@ -171,8 +171,13 @@ pub(crate) const SCHEMA_VERSION: i64 = 3;
 /// agent sessions sharing one database hit this constantly.
 ///
 /// Any doubt — unreadable version, missing metadata, another embedding
-/// dimension, a BLOB left at a stale dimension (issue #200) — returns
-/// `false` and falls back to the full, self-healing migration path.
+/// dimension — returns `false` and falls back to the full, self-healing
+/// migration path (which also runs the defensive dim-drift sweep for
+/// stale BLOBs from issue #200).
+///
+/// The dim-drift sweep itself is deliberately NOT run here: scanning
+/// `memories` with `length(embedding) != ?1` touches every row and
+/// embedding overflow page on every open (including pure CLI/hook reads).
 fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
     let version: Option<i64> = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -215,19 +220,7 @@ fn schema_is_current(conn: &Connection, embedding_dims: usize) -> bool {
     // Version 2 was also used by the memoir-ontology migration: a database
     // stamped by that binary lacks the link history columns and index and
     // must still migrate.
-    if !column_exists(conn, "concept_links", "invalidated_at") || !link_history_index_exists(conn) {
-        return false;
-    }
-    let dim_bytes = (stored_dims * 4) as i64;
-    let drifted: Option<bool> = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories \
-             WHERE embedding IS NOT NULL AND length(embedding) != ?1)",
-            [dim_bytes],
-            |row| row.get(0),
-        )
-        .ok();
-    drifted == Some(false)
+    column_exists(conn, "concept_links", "invalidated_at") && link_history_index_exists(conn)
 }
 
 pub fn init_db_with_dims(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
@@ -686,6 +679,8 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
         CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_project_updated ON sessions(project, updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY,
@@ -700,6 +695,7 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
         CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
         CREATE INDEX IF NOT EXISTS idx_messages_role ON messages(role);
+        CREATE INDEX IF NOT EXISTS idx_messages_session_ts ON messages(session_id, ts);
 
         -- Async-extraction queue. When `[extraction.summarizer].provider`
         -- is set to anything other than `none`, hooks insert raw tool
@@ -1483,6 +1479,9 @@ mod tests {
         insert_raw_memory_with_blob_dim(&conn, "ok-768", 768);
         insert_raw_memory_with_blob_dim(&conn, "drift-384", 384);
 
+        // Normal opens stay O(1) and skip the migration sweep; roll back the
+        // schema version to simulate a migration/upgrade triggering the sweep.
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
         init_db_with_dims(&conn, 384).unwrap();
 
         assert_eq!(embedding_byte_len(&conn, "ok-768"), Some(768 * 4));
@@ -1509,7 +1508,10 @@ mod tests {
         // And a row with a correct 384d blob — must be kept.
         insert_raw_memory_with_blob_dim(&conn, "ok-384", 384);
 
-        // Re-running init at the *same* dim should still trigger the sweep.
+        // Normal opens stay O(1) and skip the migration sweep; roll back the
+        // schema version to simulate a migration/upgrade triggering the sweep.
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        // Re-running init when a migration fires should trigger the sweep.
         init_db_with_dims(&conn, 384).unwrap();
 
         assert_eq!(
@@ -1701,8 +1703,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
         let expected = (
-            3,
-            "d9b7101217ca5344cc92b477cbe721bb32b7e19c25983a4030c5ddc3241d5660",
+            4,
+            "f7314e82d6f80bbb1ca78ea6b510ee7f90b2bc03445c3e7cdb20a7b07c2cf353",
         );
         assert_eq!(
             (SCHEMA_VERSION, schema_fingerprint(&conn).as_str()),

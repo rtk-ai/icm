@@ -1,6 +1,6 @@
 [package]
 name = "icm-store"
-version = "0.11.10"
+version = "0.11.12"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/rtk-ai/icm"
@@ -35,6 +35,7 @@ opensearch = ["dep:ureq", "dep:base64"]
 
 [dependencies]
 icm-core = { path = "../icm-core" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
@@ -58,7 +59,7 @@ pgvector = { version = "0.4", features = ["postgres"], optional = true }
 # OpenSearch backend (opt-in). Blocking HTTP client + JSON bodies hit the
 # OpenSearch REST API directly — no async runtime, matching the store's
 # synchronous trait surface. `base64` encodes optional basic-auth creds.
-ureq = { version = "2", features = ["json", "tls"], optional = true }
+ureq = { version = "3", features = ["json", "rustls"], optional = true }
 base64 = { version = "0.23", optional = true }
 
 [dev-dependencies]

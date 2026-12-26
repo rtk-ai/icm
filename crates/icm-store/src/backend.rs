@@ -20,7 +20,7 @@ use icm_core::{
 
 use crate::common::{
     CodeArea, ConsolidationJob, HookEvent, HookEventInsert, HookStatsRow, PendingRow,
-    TopicMergeStats,
+    TopicMergeStats, TranscriptPruneStats,
 };
 
 #[cfg(feature = "backend-sqlite")]
@@ -251,6 +251,22 @@ impl Store {
             _ => Err(IcmError::Config(
                 "rebuild_search_indexes is only supported on the SQLite backend".into(),
             )),
+        }
+    }
+
+    /// Delete transcript messages older than `days` days, remove orphaned
+    /// sessions, rebuild `messages_fts`, and run `VACUUM` (SQLite backend
+    /// only). Remote backends return [`IcmError::Unsupported`].
+    pub fn prune_transcripts_older_than(
+        &self,
+        days: u32,
+        dry_run: bool,
+    ) -> IcmResult<TranscriptPruneStats> {
+        match self {
+            #[cfg(feature = "backend-sqlite")]
+            Store::Sqlite(s) => s.prune_older_than(days, dry_run),
+            #[allow(unreachable_patterns)]
+            _ => Err(IcmError::Unsupported("transcript prune".into())),
         }
     }
 
@@ -772,6 +788,29 @@ impl Store {
     }
     pub fn list_topics_with_prefix(&self, prefix: Option<&str>) -> IcmResult<Vec<(String, usize)>> {
         dispatch!(self, list_topics_with_prefix(prefix))
+    }
+    /// Compute health metrics for every topic.
+    ///
+    /// Uses a single `GROUP BY topic` query on SQLite and falls back to
+    /// `list_topics()` + `topic_health(topic)` on remote backends.
+    pub fn all_topic_health(&self) -> IcmResult<Vec<TopicHealth>> {
+        match self {
+            #[cfg(feature = "backend-sqlite")]
+            Store::Sqlite(s) => s.all_topic_health(),
+            #[cfg(any(feature = "postgres", feature = "opensearch"))]
+            _ => {
+                let topics = self.list_topics()?;
+                let mut results = Vec::with_capacity(topics.len());
+                for (topic, _) in &topics {
+                    match self.topic_health(topic) {
+                        Ok(h) => results.push(h),
+                        Err(IcmError::NotFound(_)) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(results)
+            }
+        }
     }
     pub fn detect_patterns(
         &self,

@@ -268,16 +268,18 @@ impl SqliteStore {
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
 
         // FTS5's rank is minus the BM25: turned back so higher reads better.
-        let raw = scored
-            .iter()
-            .map(|(memory, rank)| (memory.id.clone(), -*rank as f32))
-            .collect();
+        // Filter before inserting into `raw` to avoid cloning ids for
+        // discarded candidates.
+        let mut kept = Vec::new();
+        let mut raw = HashMap::new();
+        for (memory, rank) in scored {
+            if keep(&memory) {
+                raw.insert(memory.id.clone(), -rank as f32);
+                kept.push(memory);
+            }
+        }
         Ok(Arm {
-            kept: scored
-                .into_iter()
-                .map(|(memory, _)| memory)
-                .filter(|memory| keep(memory))
-                .collect(),
+            kept,
             raw,
             no_embedding,
             saturated,
@@ -312,17 +314,20 @@ impl SqliteStore {
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
 
-        let raw = scored
-            .iter()
-            .filter(|(_, similarity)| !similarity.is_nan())
-            .map(|(memory, similarity)| (memory.id.clone(), *similarity))
-            .collect();
+        // Filter before inserting into `raw` to avoid cloning ids for
+        // discarded candidates.
+        let mut kept = Vec::new();
+        let mut raw = HashMap::new();
+        for (memory, similarity) in scored {
+            if keep(&memory) {
+                if !similarity.is_nan() {
+                    raw.insert(memory.id.clone(), similarity);
+                }
+                kept.push(memory);
+            }
+        }
         Ok(Arm {
-            kept: scored
-                .into_iter()
-                .map(|(memory, _)| memory)
-                .filter(|memory| keep(memory))
-                .collect(),
+            kept,
             raw,
             no_embedding: HashSet::new(),
             saturated,

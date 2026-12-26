@@ -26,6 +26,7 @@ mod aml;
 mod graph_layout;
 #[cfg(feature = "http-api")]
 mod http_api;
+mod http_embedder;
 mod import;
 mod install_manifest;
 mod jev;
@@ -2422,52 +2423,103 @@ fn report_embedding_warning(warning: &str, quiet: bool) {
     }
 }
 
-/// Embedder for `model`, or `None` when this binary does not know it.
-#[cfg(feature = "embeddings")]
-fn load_known_embedder(model: &str) -> Option<icm_core::FastEmbedder> {
-    icm_core::FastEmbedder::try_with_model(model).ok()
-}
-
-#[cfg(not(feature = "embeddings"))]
-fn load_known_embedder(_model: &str) -> Option<DisabledEmbedder> {
-    None
-}
-
-#[cfg(feature = "embeddings")]
-fn init_embedder(model: &str) -> Option<icm_core::FastEmbedder> {
-    Some(icm_core::FastEmbedder::with_model(model))
-}
-
-/// Placeholder embedder for builds without the `embeddings` feature.
+/// The embedder this run uses.
 ///
-/// It is never instantiated (`init_embedder` always returns `None` and the
-/// runtime guards on `embeddings_enabled`), but giving the no-embeddings
-/// build a concrete `Embedder` type lets the many
-/// `embedder.as_ref().map(|e| e as &dyn Embedder)` call sites compile
-/// without per-site `#[cfg]` gates.
-#[cfg(not(feature = "embeddings"))]
-struct DisabledEmbedder;
+/// `Http` talks to an OpenAI-compatible `/v1/embeddings` endpoint (a local
+/// oMLX / Ollama server) and works in every build, `--no-default-features`
+/// included; `Fast` is the in-process ONNX model and needs the `embeddings`
+/// feature.
+enum CliEmbedder {
+    Http(http_embedder::HttpEmbedder),
+    #[cfg(feature = "embeddings")]
+    Fast(icm_core::FastEmbedder),
+}
 
-#[cfg(not(feature = "embeddings"))]
-impl icm_core::Embedder for DisabledEmbedder {
-    fn embed(&self, _text: &str) -> icm_core::IcmResult<Vec<f32>> {
-        Err(icm_core::IcmError::Embedding(
-            "this build was compiled without the `embeddings` feature".into(),
-        ))
+impl icm_core::Embedder for CliEmbedder {
+    fn embed(&self, text: &str) -> icm_core::IcmResult<Vec<f32>> {
+        match self {
+            Self::Http(e) => e.embed(text),
+            #[cfg(feature = "embeddings")]
+            Self::Fast(e) => e.embed(text),
+        }
     }
-    fn embed_batch(&self, _texts: &[&str]) -> icm_core::IcmResult<Vec<Vec<f32>>> {
-        Err(icm_core::IcmError::Embedding(
-            "this build was compiled without the `embeddings` feature".into(),
-        ))
+
+    fn embed_query(&self, text: &str) -> icm_core::IcmResult<Vec<f32>> {
+        match self {
+            Self::Http(e) => e.embed_query(text),
+            #[cfg(feature = "embeddings")]
+            Self::Fast(e) => e.embed_query(text),
+        }
     }
+
+    fn embed_batch(&self, texts: &[&str]) -> icm_core::IcmResult<Vec<Vec<f32>>> {
+        match self {
+            Self::Http(e) => e.embed_batch(texts),
+            #[cfg(feature = "embeddings")]
+            Self::Fast(e) => e.embed_batch(texts),
+        }
+    }
+
     fn dimensions(&self) -> usize {
-        icm_core::DEFAULT_EMBEDDING_DIMS
+        match self {
+            Self::Http(e) => e.dimensions(),
+            #[cfg(feature = "embeddings")]
+            Self::Fast(e) => e.dimensions(),
+        }
     }
 }
 
-#[cfg(not(feature = "embeddings"))]
-fn init_embedder(_model: &str) -> Option<DisabledEmbedder> {
-    None
+/// `[embeddings] provider = "http"` — the endpoint in `api_url` serves the model.
+fn http_provider(cfg: &config::EmbeddingsConfig) -> bool {
+    cfg.provider.eq_ignore_ascii_case("http")
+}
+
+/// Embedder for `model`, or `None` when this setup cannot serve that model.
+///
+/// With the `http` provider only the configured model can be loaded: the
+/// endpoint serves one model under one name, and a database recorded with a
+/// different one then runs keyword-only (see `plan_embeddings`).
+#[allow(unused_variables)]
+fn load_known_embedder(cfg: &config::EmbeddingsConfig, model: &str) -> Option<CliEmbedder> {
+    if http_provider(cfg) {
+        return model
+            .eq_ignore_ascii_case(&cfg.model)
+            .then(|| {
+                http_embedder::HttpEmbedder::from_config(cfg)
+                    .ok()
+                    .map(CliEmbedder::Http)
+            })
+            .flatten();
+    }
+    #[cfg(feature = "embeddings")]
+    {
+        icm_core::FastEmbedder::try_with_model(model)
+            .ok()
+            .map(CliEmbedder::Fast)
+    }
+    #[cfg(not(feature = "embeddings"))]
+    {
+        None
+    }
+}
+
+#[allow(unused_variables)]
+fn init_embedder(cfg: &config::EmbeddingsConfig) -> Option<CliEmbedder> {
+    if http_provider(cfg) {
+        return http_embedder::HttpEmbedder::from_config(cfg)
+            .ok()
+            .map(CliEmbedder::Http);
+    }
+    #[cfg(feature = "embeddings")]
+    {
+        Some(CliEmbedder::Fast(icm_core::FastEmbedder::with_model(
+            &cfg.model,
+        )))
+    }
+    #[cfg(not(feature = "embeddings"))]
+    {
+        None
+    }
 }
 
 /// `icm embeddings status|download` — manage the semantic-search runtime.
@@ -2603,16 +2655,18 @@ fn main() -> Result<()> {
         // The `embeddings` command manages the runtime itself; skip activation
         // and any prompt here so `status` reports the pristine environment.
         && !matches!(cli.command, Commands::Embeddings { .. })
-        && {
+        // An HTTP endpoint needs no onnxruntime at all — only an in-process
+        // model does, so the runtime check is skipped for `provider = "http"`.
+        && (http_provider(&cfg.embeddings) || {
             use std::io::IsTerminal;
             let interactive = !matches!(cli.command, Commands::Serve { .. } | Commands::Hook { .. })
                 && std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal();
             ort_runtime::ensure_for_run(interactive)
-        };
+        });
     #[allow(unused_variables)]
     let embedder = if embeddings_enabled {
-        init_embedder(&cfg.embeddings.model)
+        init_embedder(&cfg.embeddings)
     } else {
         None
     };
@@ -2671,13 +2725,13 @@ fn main() -> Result<()> {
     // Without an embedder the stored dimension is reused as before (#267).
     let embed_migrate = matches!(cli.command, Commands::Embed { migrate: true, .. });
     let (embedding_dims, peeked_embedding_warning) =
-        match init_embedder(&cfg.embeddings.model).filter(|_| embedder.is_some()) {
+        match init_embedder(&cfg.embeddings).filter(|_| embedder.is_some()) {
             Some(requested) => opening_dims(
                 requested,
                 &cfg.embeddings.model,
                 &db_path,
                 embed_migrate,
-                load_known_embedder,
+                |model| load_known_embedder(&cfg.embeddings, model),
             ),
             None => (resolve_embedding_dims(None, &db_path, &cfg), None),
         };
@@ -2797,7 +2851,7 @@ fn main() -> Result<()> {
                 &store,
                 requested,
                 &cfg.embeddings.model,
-                load_known_embedder,
+                |model| load_known_embedder(&cfg.embeddings, model),
             );
             if let Some(warning) = &warning {
                 report_embedding_warning(warning, quiet_embedding_warnings);
@@ -21900,7 +21954,7 @@ mod embedding_guard_tests {
     fn load_known_embedder_accepts_quantized_variants_and_rejects_unknown() {
         use icm_core::Embedder as _;
 
-        assert!(load_known_embedder("vendor/does-not-exist").is_none());
+        assert!(load_known_embedder(&config::EmbeddingsConfig::default(), "vendor/does-not-exist").is_none());
 
         for (model, expected_dims) in [
             ("EmbeddingGemma300MQ4", 768),
@@ -21909,7 +21963,7 @@ mod embedding_guard_tests {
             ("AllMiniLML12V2Q", 384),
             ("intfloat/multilingual-e5-small", 384),
         ] {
-            let embedder = load_known_embedder(model)
+            let embedder = load_known_embedder(&config::EmbeddingsConfig::default(), model)
                 .unwrap_or_else(|| panic!("expected {model} to be recognized"));
             assert_eq!(
                 embedder.dimensions(),

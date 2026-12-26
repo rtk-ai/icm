@@ -2567,7 +2567,13 @@ fn main() -> Result<()> {
         Commands::Hook { .. } | Commands::Serve { .. } => {
             auto_update::on_command(&cfg.update, auto_update::Caller::Program);
         }
-        _ => auto_update::on_command(&cfg.update, auto_update::Caller::Person),
+        Commands::Telemetry { .. } => {
+            auto_update::on_command(&cfg.update, auto_update::Caller::Person);
+        }
+        _ => {
+            auto_update::on_command(&cfg.update, auto_update::Caller::Person);
+            telemetry::maybe_ping(&cfg);
+        }
     }
 
     #[cfg(feature = "http-api")]

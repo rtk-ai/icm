@@ -56,7 +56,10 @@ pub use facts_store::{FactsStore, concept_facts};
 pub use fastembed_embedder::{DEFAULT_MODEL as DEFAULT_EMBEDDING_MODEL, FastEmbedder};
 pub use feedback::{Feedback, FeedbackStats};
 pub use feedback_store::FeedbackStore;
-pub use fusion::{FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance, rrf_fuse};
+pub use fusion::{
+    ARM_K, ARM_RANK_SHARE, FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance,
+    ScoredList, fuse_arms, rrf_fuse,
+};
 pub use memoir::{
     Concept, ConceptLink, ENTITY_NAMESPACE, Label, Memoir, MemoirStats, Ontology, Relation,
     RelationRule, TYPE_NAMESPACE, concept_type, ontology_violations,

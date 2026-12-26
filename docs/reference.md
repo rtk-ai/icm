@@ -497,7 +497,7 @@ ICM gives your AI agent a real memory — not a note-taking tool, not a context 
             │  accessed/critical   │  Concepts + Relations    │
             ├──────────────────────┴──────────────────────────┤
             │          SQLite + FTS5 + sqlite-vec             │
-            │  Hybrid recall: BM25 + vectors + dates (RRF)    │
+            │  Hybrid recall: BM25 + vectors + dates, fused   │
             └─────────────────────────────────────────────────┘
 ```
 
@@ -530,7 +530,7 @@ Decay is **access-aware**: frequently recalled memories decay slower (`decay / (
 
 ### Hybrid search
 
-Recall fuses up to three ranked lists by reciprocal rank (RRF):
+Recall fuses up to three ranked lists, on each hit's rank and on how far its score stands out within its own list:
 - **FTS5 BM25** — full-text keyword matching, always on
 - **Cosine similarity** — semantic vector search via sqlite-vec, when an embedding model is loaded
 - **Date window** — when the query names a period ("last week", "in March 2024")

@@ -1,7 +1,7 @@
 //! The v2 recall pipeline: one entry point shared by every surface (HTTP,
 //! MCP, CLI) so a ranking or budget change is made once.
 //!
-//! [`recall_v2`] embeds the query, ranks deep candidates by rank fusion
+//! [`recall_v2`] embeds the query, ranks deep candidates by fusing the arms
 //! (`Store::search_ranked`), applies the caller's filters before the cut,
 //! cuts by token budget or by count, optionally appends `related_ids`
 //! neighbors in the room that is left, and records the access.

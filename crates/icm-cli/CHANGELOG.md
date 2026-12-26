@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.11.13](https://github.com/rtk-ai/icm/compare/icm-v0.11.12...icm-v0.11.13) (2026-12-26)
+
+
+### Features
+
+* **compress:** add extractive context compressor (LLMLingua-2 ONNX + heuristic fallback) ([#620](https://github.com/rtk-ai/icm/issues/620)) ([380cb21](https://github.com/rtk-ai/icm/commit/380cb21c10a037691e8aa437741226e3aba8e406))
+* **models:** add hardware detection in init, full verified catalog with CPU/macOS/NVIDIA ratings, and local bench ([#622](https://github.com/rtk-ai/icm/issues/622)) ([e29c89d](https://github.com/rtk-ai/icm/commit/e29c89d6283fe407192b8b0d5deee04b9e26f7d1))
+* **models:** add local ONNX model manager CLI and interactive TUI tab ([#621](https://github.com/rtk-ai/icm/issues/621)) ([18bf3e0](https://github.com/rtk-ai/icm/commit/18bf3e005f22b71e77685f710632b7cc7eb9cd68))
+* **recall:** add local ONNX cross-encoder reranker via fastembed ([a00dbde](https://github.com/rtk-ai/icm/commit/a00dbdebb1f3b023228d7c080f9a0ec1623b601a))
+* **recall:** add local ONNX cross-encoder reranker via fastembed ([2acb234](https://github.com/rtk-ai/icm/commit/2acb2348fec63601dd062ae6aa9c7b7e0b87d372))
+* **recall:** fuse arms on rank and relative score, faster start, bounded long queries ([9e449bd](https://github.com/rtk-ai/icm/commit/9e449bd964fb0eca9ee6f046d8ee6aca5cb54ab3))
+* **recall:** fuse the arms on rank and relative score ([84c4dae](https://github.com/rtk-ai/icm/commit/84c4dae3afea4e8baa282dc0e94d2eef78248d92))
+* **recall:** match other forms of a word, keep facts stated in lists ([09f7ec6](https://github.com/rtk-ai/icm/commit/09f7ec6a19c04dc1e4cae866041bda3ae7e8fbe2))
+* **recall:** match other forms of a word, keep facts stated in lists ([3c8a4a2](https://github.com/rtk-ai/icm/commit/3c8a4a2b841b1e216bded30491a9cc940a6a6a96))
+
+
+### Performance Improvements
+
+* **store:** stop scanning memories at every start, bound the substring fallback ([6eb636e](https://github.com/rtk-ai/icm/commit/6eb636ebe483ba073a98dbcb0c78e30ed5b19be1))
+
 ## [0.11.12](https://github.com/rtk-ai/icm/compare/icm-v0.11.11...icm-v0.11.12) (2026-12-23)
 
 

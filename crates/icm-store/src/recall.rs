@@ -1656,10 +1656,13 @@ mod pipeline_tests {
         let emb = WordEmbedder;
         // Shares no word with the query.
         let neighbor = add(&s, "notes", "postgres pool sizing", None);
-        // Best hit, embedded, linked to the neighbor.
+        // Best hit, embedded, linked to the neighbor. Shorter than the
+        // next one, so its lexical score is strictly higher: at equal
+        // scores the order falls to the ids, which are random within a
+        // millisecond.
         let mut top = Memory::new(
             "notes".into(),
-            "deploy checklist for the api".into(),
+            "deploy checklist".into(),
             Importance::Medium,
         );
         top.embedding = Some(emb.embed(&top.embed_text()).unwrap());

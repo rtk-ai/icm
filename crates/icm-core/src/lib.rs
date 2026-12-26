@@ -64,7 +64,10 @@ pub use facts_store::{FactsStore, concept_facts};
 pub use fastembed_embedder::{DEFAULT_MODEL as DEFAULT_EMBEDDING_MODEL, FastEmbedder};
 pub use feedback::{Feedback, FeedbackStats};
 pub use feedback_store::FeedbackStore;
-pub use fusion::{FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance, rrf_fuse};
+pub use fusion::{
+    ARM_K, ARM_RANK_SHARE, FusedHit, RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance,
+    ScoredList, fuse_arms, rrf_fuse,
+};
 #[cfg(feature = "embeddings")]
 pub use local_reranker::LocalReranker;
 pub use local_reranker::{DEFAULT_RERANKER_MODEL, canonical_reranker_model};

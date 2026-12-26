@@ -1760,8 +1760,8 @@ enum CodeAreasFormat {
     Json,
 }
 
-#[derive(Clone, ValueEnum)]
-enum InitMode {
+#[derive(Debug, Clone, ValueEnum)]
+pub(crate) enum InitMode {
     /// MCP server plugin (Claude calls icm tools natively)
     Mcp,
     /// CLAUDE.md instructions (Claude calls icm via Bash)
@@ -7156,19 +7156,69 @@ fn cmd_init(
     // Mistral Vibe relocates its whole home with VIBE_HOME (default ~/.vibe).
     let vibe_dir = cli_config_dir("VIBE_HOME", ".vibe", &home);
 
-    // `standard` enables cli + skill + hook (everything *except* MCP).
-    // `all` keeps the legacy meaning: cli + skill + hook + mcp.
-    let do_mcp = matches!(mode, InitMode::Mcp | InitMode::All);
-    let do_cli = matches!(mode, InitMode::Cli | InitMode::All | InitMode::Standard);
-    let do_skill = matches!(mode, InitMode::Skill | InitMode::All | InitMode::Standard);
-    let do_hook = matches!(mode, InitMode::Hook | InitMode::All | InitMode::Standard);
-
     // Shared across every mode for tool detection.
     let vscode_data = if cfg!(target_os = "macos") {
         PathBuf::from(&home).join("Library/Application Support/Code/User")
     } else {
         PathBuf::from(&home).join(".config/Code/User")
     };
+
+    // Interactive 4-step TUI setup wizard (à la `rtk init`) when running in a
+    // TTY without `--no-prompt`. Lets the user pick which AI tools to configure
+    // with checkboxes, choose mode/scope, pick a hardware-recommended local
+    // ONNX model preset, and set auto-update + telemetry before touching disk.
+    #[cfg(feature = "tui")]
+    let wizard_outcome = if setup::should_prompt(no_prompt) {
+        let detected_set: std::collections::HashSet<&'static str> = setup::ALL_INIT_TOOLS
+            .iter()
+            .filter(|&&(name, _)| detect_tool(name, &home, &vscode_data))
+            .map(|&(name, _)| name)
+            .collect();
+        match setup::wizard_tui::run_setup_wizard_tui(
+            &detected_set,
+            mode.clone(),
+            per_project,
+            cfg,
+        )? {
+            Some(outcome) => Some(outcome),
+            None => {
+                println!("Setup cancelled; no changes were made.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "tui"))]
+    let wizard_outcome: Option<setup::WizardOutcome> = None;
+
+    let mode = wizard_outcome
+        .as_ref()
+        .map(|w| w.mode.clone())
+        .unwrap_or(mode);
+    let per_project = wizard_outcome
+        .as_ref()
+        .map(|w| w.per_project)
+        .unwrap_or(per_project);
+    let selected_tools = wizard_outcome.as_ref().map(|w| &w.selected_tools);
+    let skip_reason = if selected_tools.is_some() {
+        "not selected"
+    } else {
+        "not detected"
+    };
+    let tool_enabled = |name: &str| -> bool {
+        match selected_tools {
+            Some(picked) => picked.contains(name),
+            None => force || detect_tool(name, &home, &vscode_data),
+        }
+    };
+
+    // `standard` enables cli + skill + hook (everything *except* MCP).
+    // `all` keeps the legacy meaning: cli + skill + hook + mcp.
+    let do_mcp = matches!(mode, InitMode::Mcp | InitMode::All);
+    let do_cli = matches!(mode, InitMode::Cli | InitMode::All | InitMode::Standard);
+    let do_skill = matches!(mode, InitMode::Skill | InitMode::All | InitMode::Standard);
+    let do_hook = matches!(mode, InitMode::Hook | InitMode::All | InitMode::Standard);
 
     // Load (or create) the install manifest. Every configured path gets
     // recorded so a future `icm uninstall` doesn't have to derive the
@@ -7260,8 +7310,8 @@ fn cmd_init(
         ];
 
         for (name, config_path, key) in &tools {
-            if !force && !detect_tool(name, &home, &vscode_data) {
-                println!("[mcp] {name:<16} skipped (not detected)");
+            if !tool_enabled(name) {
+                println!("[mcp] {name:<16} skipped ({skip_reason})");
                 continue;
             }
             if let Ok(entry) = install_manifest::InstallManifest::entry_from_disk(
@@ -7281,8 +7331,8 @@ fn cmd_init(
         } else {
             PathBuf::from(&home).join(".config/zed/settings.json")
         };
-        if !force && !detect_tool("Zed", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "Zed");
+        if !tool_enabled("Zed") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "Zed");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &zed_path,
@@ -7297,8 +7347,8 @@ fn cmd_init(
 
         // Codex CLI uses TOML format
         let codex_path = codex_dir.join("config.toml");
-        if !force && !detect_tool("Codex CLI", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "Codex CLI");
+        if !tool_enabled("Codex CLI") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "Codex CLI");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &codex_path,
@@ -7313,8 +7363,8 @@ fn cmd_init(
 
         // OpenCode uses different JSON structure (command is array, key is "mcp")
         let opencode_path = PathBuf::from(&home).join(".config/opencode/opencode.json");
-        if !force && !detect_tool("OpenCode", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "OpenCode");
+        if !tool_enabled("OpenCode") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "OpenCode");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &opencode_path,
@@ -7329,8 +7379,8 @@ fn cmd_init(
 
         // Copilot CLI uses mcpServers key with explicit "type": "local"
         let copilot_path = copilot_dir.join("mcp-config.json");
-        if !force && !detect_tool("Copilot CLI", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "Copilot CLI");
+        if !tool_enabled("Copilot CLI") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "Copilot CLI");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &copilot_path,
@@ -7345,8 +7395,8 @@ fn cmd_init(
 
         // Continue.dev uses YAML config with mcpServers key
         let continue_path = PathBuf::from(&home).join(".continue/config.yaml");
-        if !force && !detect_tool("Continue.dev", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "Continue.dev");
+        if !tool_enabled("Continue.dev") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "Continue.dev");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &continue_path,
@@ -7362,8 +7412,8 @@ fn cmd_init(
         // Mistral Vibe uses a TOML config with an array of tables:
         // `[[mcp_servers]]` where each entry carries its own `name`.
         let vibe_path = vibe_dir.join("config.toml");
-        if !force && !detect_tool("Mistral Vibe", &home, &vscode_data) {
-            println!("[mcp] {:<16} skipped (not detected)", "Mistral Vibe");
+        if !tool_enabled("Mistral Vibe") {
+            println!("[mcp] {:<16} skipped ({skip_reason})", "Mistral Vibe");
         } else {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &vibe_path,
@@ -7495,8 +7545,8 @@ icm topics                                # list all topics\n\
         ];
 
         for (label, detect, path) in &global_files {
-            if !force && !detect_tool(detect, &home, &vscode_data) {
-                println!("[cli] {label:<16} skipped (not detected)");
+            if !tool_enabled(detect) {
+                println!("[cli] {label:<16} skipped ({skip_reason})");
                 continue;
             }
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
@@ -7551,8 +7601,8 @@ icm topics                                # list all topics\n\
                 println!("[cli] {label:<16} skipped (project-level only — pass --per-project)");
                 continue;
             }
-            if !force && !detect_tool(detect, &home, &vscode_data) {
-                println!("[cli] {label:<16} skipped (not detected)");
+            if !tool_enabled(detect) {
+                println!("[cli] {label:<16} skipped ({skip_reason})");
                 continue;
             }
             if let Some(reason) = project_write_refusal(&cwd, path) {
@@ -7628,7 +7678,7 @@ End with a one-line recap.
         let icm_remember_session_prompt: &str = &icm_remember_session_prompt;
         // Claude Code: ~/.claude/commands/ (or $CLAUDE_CONFIG_DIR/commands/)
         let claude_skills_dir = claude_dir.join("commands");
-        if force || detect_tool("Claude Code", &home, &vscode_data) {
+        if tool_enabled("Claude Code") {
             for fname in ["recall.md", "remember.md", "remember-session.md"] {
                 if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                     &claude_skills_dir.join(fname),
@@ -7686,7 +7736,7 @@ Store before you reply to the user, so the note survives if the session ends.
 ";
         let cursor_icm_rule = for_this_shell(cursor_icm_rule);
         let cursor_icm_rule: &str = &cursor_icm_rule;
-        if force || detect_tool("Cursor", &home, &vscode_data) {
+        if tool_enabled("Cursor") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &cursor_rules_dir.join("icm.mdc"),
                 "Cursor rule",
@@ -7701,7 +7751,7 @@ Store before you reply to the user, so the note survives if the session ends.
 
         // Roo Code: ~/.roo/rules/ (global)
         let roo_rules_dir = PathBuf::from(&home).join(".roo/rules");
-        if force || detect_tool("Roo Code", &home, &vscode_data) {
+        if tool_enabled("Roo Code") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &roo_rules_dir.join("icm.md"),
                 "Roo Code rule",
@@ -7720,7 +7770,7 @@ Store before you reply to the user, so the note survives if the session ends.
                 "[skill] {:<16} skipped (project-level only — pass --per-project)",
                 "Kilo Code"
             );
-        } else if force || detect_tool("Kilo Code", &home, &vscode_data) {
+        } else if tool_enabled("Kilo Code") {
             let cwd = std::env::current_dir().context("failed to get current directory")?;
             let kilo_rules_dir = cwd.join(".kilocode/rules");
             let kilo_rule_path = kilo_rules_dir.join("icm.md");
@@ -7746,7 +7796,7 @@ Store before you reply to the user, so the note survives if the session ends.
 
         // Amp: ~/.config/amp/skills/
         let amp_skills_dir = PathBuf::from(&home).join(".config/amp/skills");
-        if force || detect_tool("Amp", &home, &vscode_data) {
+        if tool_enabled("Amp") {
             for fname in [
                 "icm-recall.md",
                 "icm-remember.md",
@@ -7784,7 +7834,7 @@ Store before you reply to the user, so the note survives if the session ends.
 
         // Pi: ~/.pi/agent/skills/ — same shape as Amp (see issue #259).
         let pi_skills_dir = PathBuf::from(&home).join(".pi/agent/skills");
-        if force || detect_tool("Pi", &home, &vscode_data) {
+        if tool_enabled("Pi") {
             for fname in ["icm-recall.md", "icm-remember.md"] {
                 if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                     &pi_skills_dir.join(fname),
@@ -7815,7 +7865,7 @@ Store before you reply to the user, so the note survives if the session ends.
         // `user-invocable: true` so the skill surfaces as a /icm-* slash
         // command (see the Vibe skills docs).
         let vibe_skills_base = vibe_dir.join("skills");
-        if force || detect_tool("Mistral Vibe", &home, &vscode_data) {
+        if tool_enabled("Mistral Vibe") {
             let mut install = |name: &str, prompt: &str| -> Result<()> {
                 let skill_dir = vibe_skills_base.join(format!("icm-{name}"));
                 let skill_path = skill_dir.join("SKILL.md");
@@ -7854,7 +7904,7 @@ allowed-tools: bash
         // OpenCode: https://opencode.ai/docs/skills/
         // OpenCode skills require YAML frontmatter with name and description.
         let opencode_skills_base = PathBuf::from(&home).join(".config/opencode/skills");
-        if force || detect_tool("OpenCode", &home, &vscode_data) {
+        if tool_enabled("OpenCode") {
             let mut install = |name: &str, prompt: &str| -> Result<()> {
                 let skill_dir = opencode_skills_base.join(format!("icm-{name}"));
                 let skill_path = skill_dir.join("SKILL.md");
@@ -7892,7 +7942,7 @@ description: ICM persistent memory — /{name}
     // --- Hook mode: install hooks for each detected tool ---
     if do_hook {
         let claude_settings_path = claude_dir.join("settings.json");
-        let claude_installed = force || detect_tool("Claude Code", &home, &vscode_data);
+        let claude_installed = tool_enabled("Claude Code");
 
         if !claude_installed {
             println!("[hook] {:<16} skipped (not detected)", "Claude Code");
@@ -7978,7 +8028,7 @@ description: ICM persistent memory — /{name}
         // OpenCode plugin: install TS plugin using native @opencode-ai/plugin SDK
         let opencode_plugins_dir = PathBuf::from(&home).join(".config/opencode/plugins");
         let opencode_plugin_path = opencode_plugins_dir.join("icm.ts");
-        if force || detect_tool("OpenCode", &home, &vscode_data) {
+        if tool_enabled("OpenCode") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &opencode_plugin_path,
                 "OpenCode plugin",
@@ -8026,7 +8076,7 @@ description: ICM persistent memory — /{name}
         let gemini_settings_path = gemini_dir.join("settings.json");
         let detect = &["icm hook", "icm-post-tool"];
 
-        if force || detect_tool("Gemini", &home, &vscode_data) {
+        if tool_enabled("Gemini") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &gemini_settings_path,
                 "Gemini CLI hooks",
@@ -8090,7 +8140,7 @@ description: ICM persistent memory — /{name}
         // --- Codex CLI hooks (separate hooks.json file) ---
         let codex_hooks_path = codex_dir.join("hooks.json");
 
-        if force || detect_tool("Codex CLI", &home, &vscode_data) {
+        if tool_enabled("Codex CLI") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &codex_hooks_path,
                 "Codex CLI hooks",
@@ -8161,7 +8211,7 @@ description: ICM persistent memory — /{name}
         }
 
         // --- Copilot CLI hooks (user-global ~/.copilot/settings.json) ---
-        if force || detect_tool("Copilot CLI", &home, &vscode_data) {
+        if tool_enabled("Copilot CLI") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &copilot_dir.join("settings.json"),
                 "Copilot CLI hooks",
@@ -8187,7 +8237,7 @@ description: ICM persistent memory — /{name}
         //   pre_tool  (matcher "bash") -> `icm hook pre`  (auto-allow)
         //   post_tool (all tools)      -> `icm hook post` (auto-extract)
         let vibe_hooks_path = vibe_dir.join("hooks.toml");
-        if force || detect_tool("Mistral Vibe", &home, &vscode_data) {
+        if tool_enabled("Mistral Vibe") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &vibe_hooks_path,
                 "Mistral Vibe hooks",
@@ -8223,7 +8273,7 @@ description: ICM persistent memory — /{name}
         }
 
         // --- Hermes Agent plugin (~/.hermes/plugins/icm/) — issue #552 ---
-        if force || detect_tool("Hermes", &home, &vscode_data) {
+        if tool_enabled("Hermes") {
             let hermes_dir = PathBuf::from(&home).join(".hermes/plugins/icm");
             for (fname, label) in [
                 ("__init__.py", "Hermes plugin (__init__.py)"),
@@ -8245,7 +8295,7 @@ description: ICM persistent memory — /{name}
 
         // --- Factory Droid hooks (~/.factory/hooks.json) ---
         let droid_hooks_path = PathBuf::from(&home).join(".factory/hooks.json");
-        if force || detect_tool("Factory Droid", &home, &vscode_data) {
+        if tool_enabled("Factory Droid") {
             if let Ok(e) = install_manifest::InstallManifest::entry_from_disk(
                 &droid_hooks_path,
                 "Factory Droid hooks",
@@ -8260,7 +8310,7 @@ description: ICM persistent memory — /{name}
         }
 
         // --- Trae hooks (~/.trae/hooks.json or <cwd>/.trae/hooks.json with --per-project) ---
-        if force || detect_tool("Trae", &home, &vscode_data) {
+        if tool_enabled("Trae") {
             let cwd = std::env::current_dir().context("failed to get current directory")?;
             let path = trae_hooks_path(&home, &cwd, per_project);
             if per_project && let Some(reason) = project_write_refusal(&cwd, &path) {
@@ -8289,7 +8339,9 @@ description: ICM persistent memory — /{name}
         // plugin in `plugins/opencode-icm.ts`. The CLI doesn't ship one
         // yet — tracked under issue #259. We still print the notice so
         // Pi users see that ICM is aware of them.
-        if detect_tool("Pi", &home, &vscode_data) {
+        if (selected_tools.is_some() && tool_enabled("Pi"))
+            || (selected_tools.is_none() && detect_tool("Pi", &home, &vscode_data))
+        {
             println!(
                 "[hook] {:<16} skipped (TS extension TBD — see issue #259)",
                 "Pi"
@@ -8351,8 +8403,14 @@ description: ICM persistent memory — /{name}
         }
     }
 
-    // Interactive guided setup (skipped automatically for non-TTY, CI, or --no-prompt).
-    setup::run_guided_setup(cfg, no_prompt)?;
+    // Apply TUI wizard preferences (when confirmed) or fall back to stdin
+    // guided setup on non-TUI builds.
+    if let Some(outcome) = &wizard_outcome {
+        setup::apply_wizard_config(outcome)?;
+    } else {
+        #[cfg(not(feature = "tui"))]
+        setup::run_guided_setup(cfg, no_prompt)?;
+    }
 
     println!();
     println!("  binary:   {icm_bin_str}");

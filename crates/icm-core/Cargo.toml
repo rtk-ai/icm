@@ -16,7 +16,15 @@ default = []
 # bottling CI, issue #345). rustls is vendored, so this removes the
 # dependency entirely rather than just working around it in one packaging
 # channel.
-embeddings = ["fastembed", "directories", "cachedir", "fastembed/hf-hub-rustls-tls"]
+embeddings = [
+    "fastembed",
+    "directories",
+    "cachedir",
+    "fastembed/hf-hub-rustls-tls",
+    "dep:ort",
+    "dep:tokenizers",
+    "dep:hf-hub",
+]
 # Static onnxruntime downloaded at build time (default; needs network at build).
 embeddings-static = ["embeddings", "fastembed/ort-download-binaries"]
 # onnxruntime loaded dynamically at runtime — builds with NO network, so the
@@ -32,6 +40,13 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 toml = { workspace = true }
 fastembed = { workspace = true, optional = true }
+# Direct handles to crates already pulled in by `fastembed` (zero new
+# transitive dependencies), used by the local extractive compressor
+# (`icm_core::compressor::OnnxCompressor`). Backend features come from
+# `fastembed/ort-download-binaries` or `fastembed/ort-load-dynamic`.
+ort = { version = "=2.0.0-rc.13", default-features = false, optional = true }
+tokenizers = { version = "0.23", default-features = false, optional = true }
+hf-hub = { version = "0.5", default-features = false, features = ["ureq"], optional = true }
 directories = { workspace = true, optional = true }
 cachedir = { workspace = true, optional = true }
 tracing = { workspace = true }

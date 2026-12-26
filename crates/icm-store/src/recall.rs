@@ -1,7 +1,7 @@
 //! The v2 recall pipeline: one entry point shared by every surface (HTTP,
 //! MCP, CLI) so a ranking or budget change is made once.
 //!
-//! [`recall_v2`] embeds the query, ranks deep candidates by rank fusion
+//! [`recall_v2`] embeds the query, ranks deep candidates by fusing the arms
 //! (`Store::search_ranked`), applies the caller's filters before the cut,
 //! cuts by token budget or by count, optionally appends `related_ids`
 //! neighbors in the room that is left, and records the access.
@@ -53,6 +53,12 @@ const SUBSTRING_MIN_CHARS_CJK: usize = 2;
 /// Trailing Hangul syllables the fallback also tries cutting off a word:
 /// Korean attaches particles and endings ("사건은", "사건을") to the noun.
 const HANGUL_SUFFIX_MAX: usize = 2;
+/// Query words the substring fallback reads, the ceiling the lexical index
+/// puts on its own tokens. A query can be a whole pasted text (`icm
+/// recall-context`, an HTTP or MCP recall), and removing duplicate words is
+/// quadratic in their number: 800 KB of distinct words took 6 s, with the
+/// store locked for every other caller of an HTTP server.
+const SUBSTRING_MAX_WORDS: usize = 100;
 /// Memories the substring fallback fetches before ordering them; the most
 /// `search_by_keywords` returns.
 const SUBSTRING_POOL: usize = 100;
@@ -559,8 +565,9 @@ fn is_cjk(c: char) -> bool {
         || ('\u{3040}'..='\u{30FF}').contains(&c)
 }
 
-/// Words the substring fallback searches for: the query's words, plus for a
-/// word ending in Hangul the same word without its last one or two syllables.
+/// Words the substring fallback searches for: the query's first
+/// `SUBSTRING_MAX_WORDS` words, plus for a word ending in Hangul the same
+/// word without its last one or two syllables.
 ///
 /// The lexical index keeps "사건은" as one token, so "사건" or "사건을" match
 /// nothing; the stem, as a substring, finds the stored "사건은".
@@ -571,7 +578,11 @@ fn substring_words(query: &str) -> Vec<String> {
             words.push(word);
         }
     };
-    for word in query.split(|c: char| !c.is_alphanumeric()) {
+    for word in query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(SUBSTRING_MAX_WORDS)
+    {
         let word = word.to_lowercase();
         let chars: Vec<char> = word.chars().collect();
         let min = if chars.iter().any(|c| is_cjk(*c)) {
@@ -597,9 +608,9 @@ fn substring_words(query: &str) -> Vec<String> {
 /// `hangul_only`, only the words with Hangul are searched, still ordered by
 /// every query word they contain: the other words had the lexical index.
 ///
-/// The lexical index matches whole words and does not stem, so without a
+/// The lexical index matches a word or the start of one, so without a
 /// vector arm "deploy" finds nothing in a store that only says
-/// "deployment". The legacy paths fell back to this same `LIKE` search;
+/// "redeployment". The legacy paths fell back to this same `LIKE` search;
 /// here the matches are ordered by how many query words they contain
 /// (then by weight, the store's order) and carry a score of 0. A failed
 /// search is an empty list, like any other no-match.
@@ -1645,10 +1656,13 @@ mod pipeline_tests {
         let emb = WordEmbedder;
         // Shares no word with the query.
         let neighbor = add(&s, "notes", "postgres pool sizing", None);
-        // Best hit, embedded, linked to the neighbor.
+        // Best hit, embedded, linked to the neighbor. Shorter than the
+        // next one, so its lexical score is strictly higher: at equal
+        // scores the order falls to the ids, which are random within a
+        // millisecond.
         let mut top = Memory::new(
             "notes".into(),
-            "deploy checklist for the api".into(),
+            "deploy checklist".into(),
             Importance::Medium,
         );
         top.embedding = Some(emb.embed(&top.embed_text()).unwrap());
@@ -1747,14 +1761,14 @@ mod pipeline_tests {
         assert_eq!(out.hits.len(), 120);
     }
 
-    /// The lexical index matches whole words: without a vector arm, a
-    /// query word that is only part of a stored word used to find nothing
-    /// on v2 where the legacy keyword fallback found it.
+    /// The lexical index matches a word or the start of one: without a
+    /// vector arm, a query word that sits inside a stored word used to
+    /// find nothing on v2 where the legacy keyword fallback found it.
     #[test]
     fn substring_fallback_when_no_arm_matches() {
         let s = store();
-        let both = add(&s, "notes", "the deployment broke the workers", None);
-        let one = add(&s, "notes", "deployment checklist", None);
+        let both = add(&s, "notes", "the redeployment broke the coworkers", None);
+        let one = add(&s, "notes", "redeployment checklist", None);
         add(&s, "notes", "grocery list", None);
 
         let out = run(&s, None, &request("deploy worker")).unwrap();
@@ -1803,6 +1817,25 @@ mod pipeline_tests {
         assert_eq!(substring_words("deploy to"), vec!["deploy"]);
     }
 
+    /// A pasted prompt of any length costs the fallback a fixed amount of
+    /// work: it reads the first words only, separators not counted.
+    #[test]
+    fn substring_words_read_a_bounded_part_of_the_query() {
+        let long: String = (0..50_000).map(|i| format!("--  word{i} ,")).collect();
+        let words = substring_words(&long);
+        assert_eq!(words.len(), SUBSTRING_MAX_WORDS);
+        assert_eq!(words.first().map(String::as_str), Some("word0"));
+        assert_eq!(
+            words.last().map(String::as_str),
+            Some(format!("word{}", SUBSTRING_MAX_WORDS - 1).as_str())
+        );
+
+        // Stems are extra entries, still bounded by the words read.
+        let korean: String = (0..50_000).map(|i| format!("가나{i}다라마 ")).collect();
+        let words = substring_words(&korean);
+        assert_eq!(words.len(), SUBSTRING_MAX_WORDS * (1 + HANGUL_SUFFIX_MAX));
+    }
+
     /// A Korean query word that is not a whole indexed word still finds its
     /// memory when another query word matches elsewhere (#539).
     #[test]
@@ -1834,7 +1867,7 @@ mod pipeline_tests {
     fn korean_fusion_does_not_widen_latin_words() {
         let s = store();
         let exact = add(&s, "notes", "deploy checklist", None);
-        add(&s, "notes", "deployment broke", None);
+        add(&s, "notes", "redeployment broke", None);
         add(&s, "ko-fixture", "회의는 내일입니다", None);
 
         let out = run(&s, None, &request("deploy 사건")).unwrap();
@@ -1870,7 +1903,7 @@ mod pipeline_tests {
     fn substring_fallback_is_not_used_when_the_index_matches() {
         let s = store();
         let exact = add(&s, "notes", "deploy checklist", None);
-        add(&s, "notes", "deployment broke", None);
+        add(&s, "notes", "redeployment broke", None);
 
         let out = run(&s, None, &request("deploy")).unwrap();
         assert_eq!(out.hits.len(), 1);

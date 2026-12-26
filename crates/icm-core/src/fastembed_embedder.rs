@@ -11,7 +11,7 @@ use crate::error::{IcmError, IcmResult};
 /// macOS: ~/Library/Caches/dev.icm.icm/models/
 /// Linux: ~/.cache/icm/models/
 /// Windows: C:\Users\<user>\AppData\Local\icm\icm\cache\models\
-fn cache_dir() -> PathBuf {
+pub(crate) fn cache_dir() -> PathBuf {
     ProjectDirs::from("dev", "icm", "icm")
         .map(|dirs| dirs.cache_dir().join("models"))
         .unwrap_or_else(|| {
@@ -48,7 +48,7 @@ fn onnxruntime_lib_name() -> String {
 /// `panic = "abort"` — we pre-flight the load and degrade to keyword-only rather
 /// than let the process abort.
 #[cfg(all(unix, feature = "embeddings-dynamic"))]
-fn onnxruntime_dylib_available() -> bool {
+pub(crate) fn onnxruntime_dylib_available() -> bool {
     use std::ffi::CString;
     let Ok(cname) = CString::new(onnxruntime_lib_name()) else {
         return false;
@@ -69,7 +69,7 @@ fn onnxruntime_dylib_available() -> bool {
 /// Windows equivalent of the pre-flight, via raw `kernel32` `LoadLibraryW`
 /// (kernel32 is always linked on MSVC, so no extra crate is needed).
 #[cfg(all(windows, feature = "embeddings-dynamic"))]
-fn onnxruntime_dylib_available() -> bool {
+pub(crate) fn onnxruntime_dylib_available() -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -99,7 +99,7 @@ fn onnxruntime_dylib_available() -> bool {
 /// On exotic platforms with no dlopen/LoadLibrary probe, don't block: let ort
 /// resolve the runtime itself (these targets are not shipped, issue #345).
 #[cfg(all(not(any(unix, windows)), feature = "embeddings-dynamic"))]
-fn onnxruntime_dylib_available() -> bool {
+pub(crate) fn onnxruntime_dylib_available() -> bool {
     true
 }
 
@@ -122,7 +122,7 @@ pub struct FastEmbedder {
 /// `Error::source()` (issue #568). Walking the chain surfaces the real cause (HTTP status,
 /// TLS failure, DNS/proxy error, disk full, etc.). Uses `Display` only so request headers
 /// or auth tokens are not dumped via `Debug`.
-fn format_error_chain(err: &dyn std::error::Error) -> String {
+pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
     let mut current = err.source();
     while let Some(cause) = current {
@@ -229,6 +229,38 @@ impl FastEmbedder {
             model_name: model_name.to_string(),
             dims: crate::DEFAULT_EMBEDDING_DIMS,
         })
+    }
+
+    /// Pre-download `model_name` into ICM's shared model cache directory.
+    ///
+    /// Pass `show_progress = false` when invoked from a TUI so `indicatif`
+    /// progress bars do not write over the alternate screen.
+    pub fn download_model(model_name: &str, show_progress: bool) -> IcmResult<()> {
+        let (emb_model, _) = resolve_model(model_name)?;
+        let cache = cache_dir();
+        std::fs::create_dir_all(&cache)
+            .and_then(|()| cachedir::ensure_tag(&cache))
+            .unwrap_or_else(|e| tracing::warn!("could not tag cache dir: {e}"));
+        #[cfg(feature = "embeddings-dynamic")]
+        if !onnxruntime_dylib_available() {
+            return Err(IcmError::Embedding(
+                "onnxruntime runtime not found for this load-dynamic build; \
+                 run `icm embeddings download` (or set ORT_DYLIB_PATH) first"
+                    .to_string(),
+            ));
+        }
+        let _ = TextEmbedding::try_new(
+            TextInitOptions::new(emb_model)
+                .with_show_download_progress(show_progress)
+                .with_cache_dir(cache),
+        )
+        .map_err(|e| {
+            IcmError::Embedding(format!(
+                "failed to download embedding model {model_name}: {}",
+                format_error_chain(&e)
+            ))
+        })?;
+        Ok(())
     }
 
     /// Run `f` against the lazily-initialized model, holding the lock for

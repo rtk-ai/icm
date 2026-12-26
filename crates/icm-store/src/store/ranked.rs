@@ -1,13 +1,14 @@
 //! Ranked (v2) search for the SQLite backend: deep candidates per arm,
-//! rank fusion (RRF), caller filter applied before the cut.
+//! fused on ranks and on each arm's own scores (`fuse_arms`), caller
+//! filter applied before the cut.
 //!
 //! Lives beside `search_hybrid` (`store/memory.rs`) without replacing it.
 //! The differences that matter:
 //!
 //! - candidate depth is a parameter, not `clamp(limit, 1, 5) * 4`, so the
 //!   result count is no longer capped at 40;
-//! - arms are fused on ranks, so a memory with no embedding is not capped
-//!   under the 0.3 lexical weight;
+//! - no arm's raw score is weighed against another's, so a memory with no
+//!   embedding is not capped under the 0.3 lexical weight;
 //! - `keep` runs on the candidates, so a topic/project/keyword filter
 //!   cannot empty a result set that was cut before it ran.
 //!
@@ -15,7 +16,9 @@
 
 use super::*;
 
-use icm_core::fusion::{RRF_K, RankedHit, RankedList, RankedQuery, RawRelevance, rrf_fuse};
+use icm_core::fusion::{
+    ARM_K, ARM_RANK_SHARE, RankedHit, RankedQuery, RawRelevance, ScoredList, fuse_arms,
+};
 
 /// Floor on candidates per arm: the legacy pool size, so v2 never looks
 /// at fewer candidates than `search_hybrid` does.
@@ -35,6 +38,9 @@ struct Arm {
     /// What the arm measured for each kept memory, by id: BM25 (lexical)
     /// or cosine similarity (vector).
     raw: HashMap<String, f32>,
+    /// Kept memories stored without an embedding (lexical arm only): the
+    /// vector arm cannot rank them.
+    no_embedding: HashSet<String>,
     /// The arm returned as many rows as it was asked for: more may exist
     /// beyond `depth`.
     saturated: bool,
@@ -45,6 +51,7 @@ impl Arm {
         Self {
             kept: Vec::new(),
             raw: HashMap::new(),
+            no_embedding: HashSet::new(),
             saturated: false,
         }
     }
@@ -52,8 +59,8 @@ impl Arm {
 
 impl SqliteStore {
     /// Ranked search: lexical (BM25) and vector (KNN) arms fetched
-    /// `q.depth` deep, filtered by `keep`, fused by Reciprocal Rank Fusion
-    /// and cut to `q.limit`.
+    /// `q.depth` deep, filtered by `keep`, fused on rank and relative score
+    /// (`fuse_arms`) and cut to `q.limit`.
     ///
     /// - `q.depth` is clamped to `[20, 2000]`. When fewer than `q.limit`
     ///   candidates survive `keep` and an arm was saturated, saturated arms
@@ -67,6 +74,8 @@ impl SqliteStore {
     ///   (loaded for the final hits only): it must not test `embedding`.
     /// - Ranks in the returned hits are positions after filtering, 1-based.
     ///   Scores are in (0, 1], 1.0 = first in every non-empty arm.
+    /// - A memory stored without an embedding is scored without the vector
+    ///   arm, which cannot rank it, instead of being counted last there.
     ///
     /// Errors are propagated, except an FTS5 syntax error, treated as an
     /// empty lexical arm. Writes nothing.
@@ -79,8 +88,9 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        // OR-joined, same reasoning as `search_hybrid`.
-        let match_expr = sanitize_fts_query_any(q.text);
+        // OR-joined, same reasoning as `search_hybrid`, and tolerant to
+        // inflection: the index does not stem.
+        let match_expr = sanitize_fts_query_any_inflected(q.text);
         let embedding = q.embedding.filter(|e| !e.is_empty());
 
         let mut depth = q.depth.clamp(MIN_DEPTH, MAX_DEPTH);
@@ -144,25 +154,34 @@ impl SqliteStore {
             None => Vec::new(),
         };
 
-        let fused = rrf_fuse(
+        let fts_scores = arm_scores(&fts_ids, &fts.raw);
+        let vec_scores = arm_scores(&vec_ids, &vec.raw);
+        let fused = fuse_arms(
             &[
-                RankedList {
+                ScoredList {
                     name: "fts",
                     ids: &fts_ids,
+                    scores: Some(&fts_scores),
+                    cannot_rank: None,
                     weight: 1.0,
                 },
-                RankedList {
+                ScoredList {
                     name: "vec",
                     ids: &vec_ids,
+                    scores: Some(&vec_scores),
+                    cannot_rank: Some(&fts.no_embedding),
                     weight: 1.0,
                 },
-                RankedList {
+                ScoredList {
                     name: "time",
                     ids: &time_ids,
+                    scores: None,
+                    cannot_rank: None,
                     weight: 1.0,
                 },
             ],
-            RRF_K,
+            ARM_K,
+            ARM_RANK_SHARE,
         );
 
         let mut hits: Vec<RankedHit> = Vec::with_capacity(q.limit.min(fused.len()));
@@ -202,11 +221,12 @@ impl SqliteStore {
         // Same shape as `search_hybrid`'s FTS query, in `row_to_memory`
         // column order, except NULL instead of `m.embedding`: at depth
         // 2000 that would read 2000 blobs of several KB to rank ids.
-        // `hydrate_embeddings` loads them for the final hits only.
+        // `hydrate_embeddings` loads them for the final hits only. Whether
+        // there is one is read from the row header, without the blob.
         let sql = "SELECT m.id, m.created_at, m.updated_at, m.last_accessed, m.access_count, m.weight, \
                     m.topic, m.summary, m.raw_excerpt, m.keywords, \
                     m.importance, m.source_type, m.source_data, m.related_ids, NULL, \
-                    fts.rank \
+                    fts.rank, m.embedding IS NOT NULL \
              FROM memories_fts fts \
              JOIN memories m ON m.id = fts.id \
              WHERE memories_fts MATCH ?1 \
@@ -217,7 +237,8 @@ impl SqliteStore {
         let rows = stmt.query_map(params![match_expr, depth as i64], |row| {
             let memory = row_to_memory(row)?;
             let rank: f64 = row.get(15)?;
-            Ok((memory, rank))
+            let has_embedding: bool = row.get(16)?;
+            Ok((memory, rank, has_embedding))
         });
         let rows = match rows {
             Ok(rows) => rows,
@@ -226,9 +247,15 @@ impl SqliteStore {
         };
 
         let mut scored: Vec<(Memory, f64)> = Vec::new();
+        let mut no_embedding: HashSet<String> = HashSet::new();
         for row in rows {
             match row {
-                Ok(pair) => scored.push(pair),
+                Ok((memory, rank, has_embedding)) => {
+                    if !has_embedding {
+                        no_embedding.insert(memory.id.clone());
+                    }
+                    scored.push((memory, rank));
+                }
                 Err(e) if is_fts5_syntax_error(&e) => return Ok(Arm::empty()),
                 Err(e) => return Err(db_err(e)),
             }
@@ -254,6 +281,7 @@ impl SqliteStore {
         Ok(Arm {
             kept,
             raw,
+            no_embedding,
             saturated,
         })
     }
@@ -301,6 +329,7 @@ impl SqliteStore {
         Ok(Arm {
             kept,
             raw,
+            no_embedding: HashSet::new(),
             saturated,
         })
     }
@@ -347,6 +376,15 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
+
+/// What an arm measured for each of its ids, in order. NaN where it
+/// measured nothing (a zero-norm vector): the fusion counts that as the
+/// arm's lowest score.
+fn arm_scores(ids: &[String], raw: &HashMap<String, f32>) -> Vec<f32> {
+    ids.iter()
+        .map(|id| raw.get(id).copied().unwrap_or(f32::NAN))
+        .collect()
 }
 
 /// Position of each id in a ranked list.
@@ -509,12 +547,14 @@ mod tests {
         assert_eq!(hits[0].fts_rank, Some(1));
         assert_eq!(hits[0].vec_rank, None);
         assert!(hits[0].memory.embedding.is_none());
-        // Rank fusion puts it level with the leader of the vector arm
-        // (id breaks the tie) and above every other embedded memory. The
-        // weighted blend of `search_hybrid` caps it at 0.3.
+        // The vector arm cannot rank it, so it is scored on the lexical arm
+        // alone, ahead of the leader of the vector arm, which the lexical
+        // arm did not match. The weighted blend of `search_hybrid` caps it
+        // at 0.3.
         assert_eq!(hits[1].memory.id, "d-00");
         assert_eq!(hits[1].vec_rank, Some(1));
-        assert_eq!(hits[0].score, hits[1].score);
+        assert_eq!(hits[0].score, 1.0);
+        assert_eq!(hits[1].score, 0.5);
         assert!(hits[2..].iter().all(|h| h.score < hits[0].score));
     }
 
@@ -690,6 +730,82 @@ mod tests {
         // Neither arm has anything to rank.
         let nothing = store.search_ranked(&query("", None, 10, 50), &all).unwrap();
         assert!(nothing.is_empty());
+    }
+
+    /// The lexical arm has one memory far above the rest; the vector arm
+    /// barely prefers two others. On ranks alone those two won (ranks 2+1
+    /// against 1+3).
+    #[test]
+    fn a_first_hit_that_stands_out_is_not_outvoted() {
+        let store = store();
+        put(
+            &store,
+            "target",
+            "notes",
+            "kubernetes ingress timeout: raise the ingress proxy timeout",
+            Some(spread(20)),
+        );
+        for (id, i) in [("near-1", 0), ("near-2", 10)] {
+            put(
+                &store,
+                id,
+                "notes",
+                &format!("weekly notes {id}: a timeout was mentioned"),
+                Some(spread(i)),
+            );
+        }
+        // Only the vector arm sees these: they give its scores a low end.
+        for (id, i) in [("far-1", 200), ("far-2", 210)] {
+            put(&store, id, "notes", "unrelated entry", Some(spread(i)));
+        }
+        let q_emb = axis(0);
+        let hits = store
+            .search_ranked(
+                &query("kubernetes ingress timeout", Some(&q_emb), 5, 50),
+                &all,
+            )
+            .unwrap();
+
+        assert_eq!(hits[0].memory.id, "target");
+        assert_eq!((hits[0].fts_rank, hits[0].vec_rank), (Some(1), Some(3)));
+        assert_eq!(hits[1].memory.id, "near-1");
+        assert_eq!((hits[1].fts_rank, hits[1].vec_rank), (Some(2), Some(1)));
+    }
+
+    /// A memory stored without an embedding cannot be in the vector arm.
+    /// Counted as absent from it, it lost to any memory both arms listed.
+    #[test]
+    fn a_memory_without_embedding_is_not_held_back_by_the_vector_arm() {
+        let store = store();
+        put(
+            &store,
+            "plain",
+            "notes",
+            "kubernetes ingress timeout: raise the ingress proxy timeout",
+            None,
+        );
+        for (id, i) in [("near-1", 0), ("near-2", 10)] {
+            put(
+                &store,
+                id,
+                "notes",
+                &format!("weekly notes {id}: a timeout was mentioned"),
+                Some(spread(i)),
+            );
+        }
+        let q_emb = axis(0);
+        let hits = store
+            .search_ranked(
+                &query("kubernetes ingress timeout", Some(&q_emb), 5, 50),
+                &all,
+            )
+            .unwrap();
+
+        assert_eq!(ids(&hits), vec!["plain", "near-1", "near-2"]);
+        assert_eq!((hits[0].fts_rank, hits[0].vec_rank), (Some(1), None));
+        assert_eq!(hits[0].score, 1.0);
+        assert!(hits[0].memory.embedding.is_none());
+        assert_eq!((hits[1].fts_rank, hits[1].vec_rank), (Some(2), Some(1)));
     }
 
     #[test]
@@ -891,6 +1007,37 @@ mod tests {
                 .search_ranked(&query(text, None, 5, 50), &all)
                 .unwrap();
             assert_eq!(ids(&hits), vec!["s-1"], "text = {text:?}");
+        }
+    }
+
+    /// The index does not stem: without a vector arm, a question in one
+    /// form of a word must still find a memory written in another.
+    #[test]
+    fn lexical_arm_matches_other_forms_of_a_word() {
+        let store = store();
+        put(&store, "d-1", "ops", "the deployment runs on fridays", None);
+        put(&store, "i-1", "ops", "one implementation is in rust", None);
+        put(&store, "x-1", "ops", "nothing about the subject here", None);
+
+        for (text, want) in [
+            ("deployed", "d-1"),
+            ("deploy", "d-1"),
+            ("deployments", "d-1"),
+            ("implementations", "i-1"),
+        ] {
+            let hits = store
+                .search_ranked(&query(text, None, 5, 50), &all)
+                .unwrap();
+            assert_eq!(ids(&hits), vec![want], "text = {text:?}");
+        }
+
+        // A short word, or one the stem only sits inside, is not matched.
+        for text in ["runs", "ployment"] {
+            let hits = store
+                .search_ranked(&query(text, None, 5, 50), &all)
+                .unwrap();
+            let want: Vec<&str> = if text == "runs" { vec!["d-1"] } else { vec![] };
+            assert_eq!(ids(&hits), want, "text = {text:?}");
         }
     }
 }

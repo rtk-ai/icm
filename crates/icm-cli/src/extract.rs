@@ -32,7 +32,7 @@ pub fn set_limits(min_score: f32, max_facts: usize) {
 }
 
 fn limits() -> (f32, usize) {
-    LIMITS.get().copied().unwrap_or((2.0, 20))
+    LIMITS.get().copied().unwrap_or((2.0, 30))
 }
 
 /// Extract key facts from text and store them in ICM.
@@ -1218,11 +1218,14 @@ fn ends_with_honorific(buf: &str) -> bool {
 /// - Triple-backtick-fenced blocks (markdown code) are skipped entirely:
 ///   their content is rarely usable as a "fact" and tends to contain
 ///   noise (paths, JSON, etc.).
+/// - A list item (`- `, `* `, `+ `) is one fragment, without its marker,
+///   up to `LIST_ITEM_WHOLE_MAX` chars; a longer one is split like prose.
+///   A task-list item (`- [ ] …`) is not a list item here.
 ///
 /// The kept fragments must (via `is_keepable_fragment`):
 /// - Be at least `MIN_SENTENCE_LEN` chars long.
-/// - Not start with a markdown artifact prefix (`> `, `- `, `- [`, `* `,
-///   `+ `, `# `, ```` ``` ````, `|`).
+/// - Not start with a markdown artifact prefix (`> `, `- [`, `# `,
+///   ```` ``` ````, `|`).
 /// - Not start with a subordinating-clause connector (`because `,
 ///   `rather than `, `instead of `, …) — those are mid-sentence cuts.
 /// - Not start with a lowercase letter — likewise a mid-sentence cut.
@@ -1263,6 +1266,33 @@ fn split_sentences(text: &str) -> Vec<String> {
         if in_code_fence {
             i += 1;
             continue;
+        }
+
+        // A markdown list item is one unit: its marker is dropped and its
+        // text kept whole, so a `- **Label**: value` line is a candidate
+        // and a later sentence of the item keeps its subject.
+        if at_line_start {
+            let end = chars[i..]
+                .iter()
+                .position(|&c| c == '\n')
+                .map_or(chars.len(), |p| i + p);
+            let line: String = chars[i..end].iter().collect();
+            if let Some(item) = list_item_text(&line) {
+                let trimmed = current.trim().to_string();
+                if is_keepable_fragment(&trimmed) {
+                    out.push(trimmed);
+                }
+                current.clear();
+                if item.chars().count() <= LIST_ITEM_WHOLE_MAX {
+                    if is_keepable_fragment(item) {
+                        out.push(item.to_string());
+                    }
+                } else {
+                    out.extend(split_sentences(item));
+                }
+                i = end + 1;
+                continue;
+            }
         }
 
         current.push(ch);
@@ -1309,6 +1339,24 @@ fn split_sentences(text: &str) -> Vec<String> {
     }
 
     out
+}
+
+/// Longest list item kept as a single candidate. A longer one is split
+/// into sentences like any other text.
+const LIST_ITEM_WHOLE_MAX: usize = 300;
+
+/// The text of a markdown list item (`- `, `* `, `+ `), without its marker.
+/// `None` for any other line and for a task-list item (`- [ ] …`), which is
+/// a to-do, not a fact.
+fn list_item_text(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let item = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))?
+        .trim();
+    let is_task = ["[ ]", "[x]", "[X]"].iter().any(|t| item.starts_with(t));
+    (!is_task).then_some(item)
 }
 
 /// Predicate for whether a candidate fragment from `split_sentences`
@@ -2731,6 +2779,96 @@ mod tests {
         assert!(chunks[1].contains("right-associative"));
     }
 
+    // ── List items ─────────────────────────────────────────────────────
+    // A `- ` line used to be dropped as markdown structure, with every
+    // fact it carried: on the bench-recall document, the cluster size,
+    // the ports and the companies were never candidates.
+
+    #[test]
+    fn split_keeps_list_item_without_its_marker() {
+        let text =
+            "- **Maximum cluster size**: 127 nodes (limited by the 7-bit node ID in the header)";
+        let chunks = split_sentences(text);
+        assert_eq!(
+            chunks,
+            ["**Maximum cluster size**: 127 nodes (limited by the 7-bit node ID in the header)"]
+        );
+    }
+
+    #[test]
+    fn split_keeps_list_item_whole_so_later_sentences_keep_their_subject() {
+        let text = "- **Cloudflare Workers KV** (2020): Uses a modified Meridian for edge-consistent reads. Deployed across 285 PoPs. Reported 99.97% availability.";
+        let chunks = split_sentences(text);
+        assert_eq!(chunks.len(), 1, "one item, one candidate: {chunks:?}");
+        assert!(chunks[0].starts_with("**Cloudflare Workers KV**"));
+        assert!(chunks[0].contains("285 PoPs"));
+    }
+
+    #[test]
+    fn split_accepts_every_list_marker_and_indentation() {
+        for marker in ["- ", "* ", "+ ", "  - ", "\t* "] {
+            let text = format!("{marker}Gossip protocol port: 9471 (UDP) for peer discovery");
+            let chunks = split_sentences(&text);
+            assert_eq!(
+                chunks,
+                ["Gossip protocol port: 9471 (UDP) for peer discovery"],
+                "marker {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_flushes_the_prose_before_a_list() {
+        let text = "The cluster is configured with the limits listed below\n\
+                    - **Heartbeat interval**: 250ms between two leader beats\n\
+                    - **Leader election timeout**: 2000ms (4× the commit timeout)\n\
+                    Every node applies them at startup, before joining.";
+        let chunks = split_sentences(text);
+        assert_eq!(chunks.len(), 4, "{chunks:?}");
+        assert!(chunks[0].starts_with("The cluster is configured"));
+        assert!(chunks[1].starts_with("**Heartbeat interval**"));
+        assert!(chunks[2].starts_with("**Leader election timeout**"));
+        assert!(chunks[3].starts_with("Every node applies"));
+    }
+
+    #[test]
+    fn split_cuts_a_long_list_item_into_sentences() {
+        let sentence = "The leader broadcasts a proposal to every replica of the cluster.";
+        let item = [sentence; 6].join(" ");
+        assert!(item.chars().count() > LIST_ITEM_WHOLE_MAX);
+        let chunks = split_sentences(&format!("- {item}"));
+        assert_eq!(chunks.len(), 6, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c == sentence));
+    }
+
+    #[test]
+    fn split_still_drops_short_and_lowercase_list_items() {
+        // The other rules still apply to the item's text.
+        for text in [
+            "- Updated the tests",
+            "- ran the whole suite again after the change, all green",
+        ] {
+            let chunks = split_sentences(text);
+            assert!(chunks.is_empty(), "{text:?} -> {chunks:?}");
+        }
+    }
+
+    #[test]
+    fn extract_facts_keeps_a_fact_stated_in_a_list() {
+        let text = "## 7.3 Cluster Configuration\n\n\
+                    - **Maximum cluster size**: 127 nodes (limited by the 7-bit node ID in the header)\n\
+                    - **Gossip protocol port**: 9471 (UDP) for peer discovery, 9472 (TCP) for state sync\n";
+        let facts = extract_facts(text, "test");
+        assert!(
+            facts.iter().any(|(_, c, _)| c.contains("127 nodes")),
+            "{facts:?}"
+        );
+        assert!(
+            facts.iter().any(|(_, c, _)| c.contains("9471")),
+            "{facts:?}"
+        );
+    }
+
     // ── Honorific allowlist regression tests (audit batch 7) ──────────
 
     #[test]
@@ -2965,9 +3103,18 @@ mod tests {
         assert!(tags.contains(&"kind:decision".to_string()));
     }
 
+    /// The limits used when no config was applied (tests, bench) are the
+    /// config's own defaults: the two are written in two places.
+    #[test]
+    fn built_in_limits_are_the_config_defaults() {
+        let cfg = crate::config::ExtractionConfig::default();
+        assert_eq!(limits(), (cfg.min_score, cfg.max_facts));
+        assert_eq!(cfg.max_facts, 30);
+    }
+
     /// Audit regression: `extract_facts_semantic` had no cap on returned
     /// facts, unlike its keyword-path sibling (`extract_facts`, capped at
-    /// 20) — the caller stores every returned fact unconditionally, so an
+    /// `max_facts`) — the caller stores every returned fact unconditionally, so an
     /// uncapped semantic path could flood the store from one large input.
     #[test]
     fn extract_facts_semantic_caps_returned_facts() {

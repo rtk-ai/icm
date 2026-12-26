@@ -73,13 +73,48 @@ fn embedding_model_is_recorded(conn: &Connection) -> bool {
     .unwrap_or(false)
 }
 
-fn has_any_embedding(conn: &Connection) -> Result<bool, IcmError> {
+/// Rows [`embedding_near_an_end`] reads at each end of `memories`.
+const EMBEDDING_PROBE_ROWS: i64 = 256;
+
+/// True when one of the newest or of the oldest memories carries an
+/// embedding. Reads at most `2 * EMBEDDING_PROBE_ROWS` rows, whatever the
+/// size of the table. `false` is not "none": the vectors may all sit in
+/// the middle.
+///
+/// Newest first: a database that gained embeddings late has its vectors
+/// at that end, one that always had them has them at both.
+pub(crate) fn embedding_near_an_end(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM \
+             (SELECT embedding FROM memories ORDER BY rowid DESC LIMIT ?1) \
+             WHERE embedding IS NOT NULL) \
+         OR EXISTS(SELECT 1 FROM \
+             (SELECT embedding FROM memories ORDER BY rowid LIMIT ?1) \
+             WHERE embedding IS NOT NULL)",
+        [EMBEDDING_PROBE_ROWS],
+        |row| row.get(0),
+    )
+}
+
+/// True when at least one memory carries an embedding.
+///
+/// Runs two or three times on every process start (hooks included), so
+/// its cost must not depend on where the first embedded row sits. A scan
+/// of `memories` reads the table until it meets one: on a database whose
+/// first 17,500 memories were stored without a vector, that is 17,500 wide
+/// rows per call (measured: 33 of the 46 ms of `icm topics`).
+///
+/// Both ends of the table answer the usual cases first. Whenever they do
+/// not say yes, the scan decides: only the scan can answer "none".
+pub(crate) fn has_any_embedding(conn: &Connection) -> rusqlite::Result<bool> {
+    if embedding_near_an_end(conn)? {
+        return Ok(true);
+    }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memories WHERE embedding IS NOT NULL)",
         [],
         |row| row.get(0),
     )
-    .map_err(db_err)
 }
 
 pub(crate) fn create_vec_table(conn: &Connection, embedding_dims: usize) -> Result<(), IcmError> {
@@ -885,7 +920,7 @@ fn migrate_schema(conn: &Connection, embedding_dims: usize) -> Result<(), IcmErr
             // destroyed.
             conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
             let recreated: Result<bool, IcmError> = (|| {
-                if has_any_embedding(conn)? || embedding_model_is_recorded(conn) {
+                if has_any_embedding(conn).map_err(db_err)? || embedding_model_is_recorded(conn) {
                     return Ok(false);
                 }
                 // No vector to lose and no model claiming the index:

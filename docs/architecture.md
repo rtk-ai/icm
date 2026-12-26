@@ -121,7 +121,7 @@ flowchart TD
     Q --> L1["Lexical arm<br/>FTS5 BM25"]
     Q --> L2["Vector arm<br/>sqlite-vec KNN<br/>only with an embedder"]
     Q --> L3["Temporal arm<br/>created in the named window"]
-    L1 --> U["rrf_fuse<br/>reciprocal rank fusion, k = 60"]
+    L1 --> U["fuse_arms<br/>rank and relative score in each arm, k = 10"]
     L2 --> U
     L3 --> U
     U --> N{"No arm matched?"}

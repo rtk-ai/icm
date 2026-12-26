@@ -59,8 +59,8 @@ impl Arm {
 
 impl SqliteStore {
     /// Ranked search: lexical (BM25) and vector (KNN) arms fetched
-    /// `q.depth` deep, filtered by `keep`, fused by Reciprocal Rank Fusion
-    /// and cut to `q.limit`.
+    /// `q.depth` deep, filtered by `keep`, fused on rank and relative score
+    /// (`fuse_arms`) and cut to `q.limit`.
     ///
     /// - `q.depth` is clamped to `[20, 2000]`. When fewer than `q.limit`
     ///   candidates survive `keep` and an arm was saturated, saturated arms

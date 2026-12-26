@@ -58,13 +58,8 @@ fn state_of(conn: &Connection) -> IcmResult<EmbeddingState> {
         None => metadata_value(conn, "embedding_dims")?.and_then(|s| s.parse().ok()),
     };
     let model = metadata_value(conn, META_EMBEDDING_MODEL)?.filter(|m| !m.trim().is_empty());
-    // EXISTS, not COUNT(*): this must stay cheap on a large database.
-    let has_vectors = or_missing_table(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memories WHERE embedding IS NOT NULL)",
-        [],
-        |row| row.get::<_, bool>(0),
-    ))?
-    .unwrap_or(false);
+    // Read on every start: see `has_any_embedding` for what keeps it cheap.
+    let has_vectors = or_missing_table(crate::schema::has_any_embedding(conn))?.unwrap_or(false);
     Ok(EmbeddingState {
         dims,
         model,
@@ -316,6 +311,76 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM vec_memories", [], |r| r.get(0))
             .unwrap();
         (blobs, indexed)
+    }
+
+    /// In-memory store holding, in insertion order, `before` memories
+    /// without a vector, `vectors` with one, then `after` without.
+    fn in_memory_with(before: usize, vectors: usize, after: usize) -> SqliteStore {
+        let store = SqliteStore::in_memory_with_dims(64).unwrap();
+        // Plain rows by SQL, in one statement: hundreds of `store()` calls
+        // would slow the timing tests that run beside these.
+        let plain = |from: usize, count: usize| {
+            store
+                .conn
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?2) \
+                     INSERT INTO memories \
+                         (id, created_at, last_accessed, topic, summary, importance, source_type) \
+                     SELECT 'plain-' || i, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                            'embedding-state', 'without vector ' || i, 'medium', 'manual' \
+                     FROM n WHERE ?1 < ?2",
+                    params![from as i64, (from + count) as i64],
+                )
+                .unwrap();
+        };
+        plain(0, before);
+        for i in 0..vectors {
+            store
+                .store(memory_with_vector(&format!("with vector {i}"), 64))
+                .unwrap();
+        }
+        plain(before, after);
+        store
+    }
+
+    /// Longer than the stretch read at each end of the table.
+    const PAST_THE_PROBE: usize = 300;
+
+    /// A database that gained embeddings late: every vector is at the
+    /// newest end, far from where a scan starts.
+    #[test]
+    fn embedding_presence_is_read_at_the_newest_end() {
+        let store = in_memory_with(PAST_THE_PROBE, 3, 0);
+        assert!(crate::schema::embedding_near_an_end(&store.conn).unwrap());
+        assert!(crate::schema::has_any_embedding(&store.conn).unwrap());
+        assert!(store.embedding_state().unwrap().has_vectors);
+    }
+
+    #[test]
+    fn embedding_presence_is_read_at_the_oldest_end() {
+        let store = in_memory_with(0, 3, PAST_THE_PROBE);
+        assert!(crate::schema::embedding_near_an_end(&store.conn).unwrap());
+        assert!(crate::schema::has_any_embedding(&store.conn).unwrap());
+    }
+
+    /// Vectors out of reach of both ends are still vectors: the scan
+    /// finds them.
+    #[test]
+    fn embedding_presence_in_the_middle_is_found_by_the_scan() {
+        let store = in_memory_with(PAST_THE_PROBE, 1, PAST_THE_PROBE);
+        assert!(!crate::schema::embedding_near_an_end(&store.conn).unwrap());
+        assert!(crate::schema::has_any_embedding(&store.conn).unwrap());
+        assert!(store.embedding_state().unwrap().has_vectors);
+    }
+
+    #[test]
+    fn embedding_presence_is_false_without_any_vector() {
+        for memories in [0, 5, 2 * PAST_THE_PROBE] {
+            let store = in_memory_with(memories, 0, 0);
+            assert!(!crate::schema::embedding_near_an_end(&store.conn).unwrap());
+            assert!(!crate::schema::has_any_embedding(&store.conn).unwrap());
+            assert!(!store.embedding_state().unwrap().has_vectors);
+        }
     }
 
     #[test]

@@ -9,10 +9,12 @@
 //!
 //! Zero dependencies beyond serde_json (already in icm-cli).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use serde::de::IgnoredAny;
 
 use icm_core::{Memory, MemorySource, MemoryStore};
 use icm_store::Store;
@@ -65,13 +67,23 @@ pub fn detect_format(path: &Path) -> Result<ImportFormat> {
     // Peek JSON content to discriminate formats
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let keys = first_object_keys(&content);
+    let has = |key: &str| keys.contains_key(key);
+    // ChatGPT can write `current_node` and `conversation_id` after `mapping`,
+    // which holds the whole conversation: past any fixed peek.
+    if has("mapping") && (has("conversation_id") || has("current_node")) {
+        return Ok(ImportFormat::ChatGpt);
+    }
+    // Slack exports each channel day as a bare list of messages.
+    if has("ts") && has("text") && (has("user") || has("type")) {
+        return Ok(ImportFormat::Slack);
+    }
+
     let peek = crate::truncate_at_char_boundary(&content, 4096);
 
     if peek.contains("chat_messages") || (peek.contains("\"uuid\"") && peek.contains("\"sender\""))
     {
         Ok(ImportFormat::ClaudeAi)
-    } else if peek.contains("\"mapping\"") && peek.contains("\"conversation_id\"") {
-        Ok(ImportFormat::ChatGpt)
     } else if peek.contains("\"messages\"")
         && (peek.contains("\"subtype\"") || peek.contains("\"client_msg_id\""))
     {
@@ -79,6 +91,18 @@ pub fn detect_format(path: &Path) -> Result<ImportFormat> {
     } else {
         Ok(ImportFormat::Text)
     }
+}
+
+/// Keys of the first JSON object in `content`, itself or as the first item of
+/// an array. Stops there, so a large export isn't parsed twice.
+fn first_object_keys(content: &str) -> HashMap<String, IgnoredAny> {
+    let start = content.trim_start();
+    let first = start.strip_prefix('[').unwrap_or(start);
+    serde_json::Deserializer::from_str(first)
+        .into_iter()
+        .next()
+        .and_then(|object| object.ok())
+        .unwrap_or_default()
 }
 
 // ── Parsers ──────────────────────────────────────────────────────────────
@@ -580,6 +604,59 @@ mod tests {
     fn test_detect_format_md() {
         let path = Path::new("README.md");
         assert_eq!(detect_format(path).unwrap(), ImportFormat::Text);
+    }
+
+    fn detect(content: &str) -> ImportFormat {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        std::fs::write(&path, content).unwrap();
+        detect_format(&path).unwrap()
+    }
+
+    /// The first conversation is longer than the 4096-byte peek and the id
+    /// comes after it.
+    #[test]
+    fn detect_format_finds_chatgpt_behind_a_long_first_conversation() {
+        let long = "word ".repeat(2000);
+        let chat = format!(
+            r#"{{"title": "Long", "create_time": 1.0, "mapping": {{
+                "q": {{"id": "q", "parent": null, "children": [], "message": {{
+                    "author": {{"role": "user"}}, "content": {{"parts": ["{long}"]}}}}}}
+            }}, "current_node": "q", "conversation_id": "conv-1"}}"#
+        );
+        assert_eq!(detect(&chat), ImportFormat::ChatGpt);
+        assert_eq!(detect(&format!("[{chat}, {chat}]")), ImportFormat::ChatGpt);
+    }
+
+    #[test]
+    fn detect_format_finds_a_slack_channel_export() {
+        let day = r#"[
+            {"client_msg_id": "m1", "type": "message", "user": "U001",
+             "text": "We should switch to GraphQL", "ts": "1234.0"},
+            {"type": "message", "subtype": "channel_join", "user": "U002",
+             "text": "<@U002> has joined the channel", "ts": "1235.0"}
+        ]"#;
+        assert_eq!(detect(day), ImportFormat::Slack);
+        assert_eq!(
+            detect(&format!(r#"{{"messages": {day}}}"#)),
+            ImportFormat::Slack
+        );
+    }
+
+    #[test]
+    fn detect_format_keeps_claude_and_other_json() {
+        let claude = r#"[{"uuid": "c1", "name": "Chat", "chat_messages": [
+            {"uuid": "m1", "sender": "human", "text": "Hello"}]}]"#;
+        assert_eq!(detect(claude), ImportFormat::ClaudeAi);
+        for other in [
+            r#"{"mapping": {"a": "b"}}"#,
+            r#"{"name": "icm", "text": "notes"}"#,
+            r#"[1, 2, 3]"#,
+            "[]",
+            "not json",
+        ] {
+            assert_eq!(detect(other), ImportFormat::Text, "{other}");
+        }
     }
 
     #[test]

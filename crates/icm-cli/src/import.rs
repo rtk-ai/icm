@@ -18,6 +18,7 @@ use icm_core::{Memory, MemorySource, MemoryStore};
 use icm_store::Store;
 
 use crate::extract;
+use crate::extract_semantic::SemanticScorer;
 
 // ── Data structures ──────────────────────────────────────────────────────
 
@@ -28,6 +29,9 @@ pub struct Exchange {
     #[allow(dead_code)]
     pub timestamp: Option<DateTime<Utc>>,
 }
+
+/// One conversation: its exchanges and the id its memories are attributed to.
+type Conversation = (Vec<Exchange>, String);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Role {
@@ -85,8 +89,8 @@ pub fn detect_format(path: &Path) -> Result<ImportFormat> {
 
 /// Parse Claude.ai JSON export.
 /// Format: {"uuid":"...", "chat_messages":[{"sender":"human"|"assistant","text":"..."}]}
-/// Or array of such objects.
-pub fn parse_claude_ai(content: &str) -> Result<(Vec<Exchange>, String)> {
+/// Or array of such objects. Returns one entry per conversation.
+pub fn parse_claude_ai(content: &str) -> Result<Vec<Conversation>> {
     let val: serde_json::Value = serde_json::from_str(content).context("invalid Claude.ai JSON")?;
 
     // Could be a single conversation or an array
@@ -96,13 +100,15 @@ pub fn parse_claude_ai(content: &str) -> Result<(Vec<Exchange>, String)> {
         vec![val]
     };
 
-    let mut exchanges = Vec::new();
-    let mut thread_id = String::from("claude-ai");
+    let mut parsed = Vec::new();
 
     for convo in &conversations {
-        if let Some(uuid) = convo.get("uuid").and_then(|v| v.as_str()) {
-            thread_id = uuid.to_string();
-        }
+        let mut exchanges = Vec::new();
+        let thread_id = convo
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude-ai")
+            .to_string();
 
         let messages = convo
             .get("chat_messages")
@@ -127,14 +133,17 @@ pub fn parse_claude_ai(content: &str) -> Result<(Vec<Exchange>, String)> {
                 timestamp: None,
             });
         }
+
+        parsed.push((exchanges, thread_id));
     }
 
-    Ok((exchanges, thread_id))
+    Ok(parsed)
 }
 
 /// Parse ChatGPT conversations.json export.
 /// Format: {"conversation_id":"...", "mapping":{"node_id":{"message":{"author":{"role":"..."},"content":{"parts":["..."]}}}}}
-pub fn parse_chatgpt(content: &str) -> Result<(Vec<Exchange>, String)> {
+/// Or array of such objects. Returns one entry per conversation.
+pub fn parse_chatgpt(content: &str) -> Result<Vec<Conversation>> {
     let val: serde_json::Value = serde_json::from_str(content).context("invalid ChatGPT JSON")?;
 
     // Could be array of conversations or single
@@ -144,13 +153,15 @@ pub fn parse_chatgpt(content: &str) -> Result<(Vec<Exchange>, String)> {
         vec![val]
     };
 
-    let mut exchanges = Vec::new();
-    let mut thread_id = String::from("chatgpt");
+    let mut parsed = Vec::new();
 
     for convo in &conversations {
-        if let Some(cid) = convo.get("conversation_id").and_then(|v| v.as_str()) {
-            thread_id = cid.to_string();
-        }
+        let mut exchanges = Vec::new();
+        let thread_id = convo
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chatgpt")
+            .to_string();
 
         let mapping = match convo.get("mapping").and_then(|v| v.as_object()) {
             Some(m) => m,
@@ -201,9 +212,11 @@ pub fn parse_chatgpt(content: &str) -> Result<(Vec<Exchange>, String)> {
                 timestamp: None,
             });
         }
+
+        parsed.push((exchanges, thread_id));
     }
 
-    Ok((exchanges, thread_id))
+    Ok(parsed)
 }
 
 /// Parse Claude Code JSONL session.
@@ -447,6 +460,60 @@ fn exchanges_to_text(exchanges: &[Exchange]) -> String {
 
 // ── Main import command ──────────────────────────────────────────────────
 
+/// Extract the facts of one conversation and store them, or print them on a
+/// dry run. Returns the number of facts.
+fn import_conversation(
+    store: &Store,
+    exchanges: &[Exchange],
+    thread_id: &str,
+    project: &str,
+    dry_run: bool,
+    semantic: Option<(&dyn icm_core::Embedder, &SemanticScorer)>,
+) -> Result<usize> {
+    let text = exchanges_to_text(exchanges);
+    let facts = extract::extract_and_classify_with_embedder(&text, project, semantic);
+    let fact_count = facts.len();
+
+    for (topic, content, importance, extra_kw) in facts {
+        if dry_run {
+            let kind_tags: Vec<&str> = extra_kw
+                .iter()
+                .filter(|k: &&String| k.starts_with("kind:"))
+                .map(|s: &String| s.as_str())
+                .collect();
+            let entity_tags: Vec<&str> = extra_kw
+                .iter()
+                .filter(|k: &&String| k.starts_with("entity:"))
+                .map(|s: &String| s.as_str())
+                .collect();
+            println!(
+                "  [{importance}] ({topic}) {content}{}{}",
+                if kind_tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", kind_tags.join(" "))
+                },
+                if entity_tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", entity_tags.join(", "))
+                },
+            );
+        } else {
+            let mut mem = Memory::new(topic, content, importance);
+            mem.source = MemorySource::Conversation {
+                thread_id: thread_id.to_string(),
+            };
+            mem.keywords = extra_kw;
+            let raw = crate::truncate_at_char_boundary(&text, 500);
+            mem.raw_excerpt = Some(raw.to_string());
+            store.store(mem)?;
+        }
+    }
+
+    Ok(fact_count)
+}
+
 pub fn cmd_import(
     store: &Store,
     path: PathBuf,
@@ -466,6 +533,10 @@ pub fn cmd_import(
         return Ok(());
     }
 
+    // Built once for the whole import: every build embeds all the anchors.
+    let scorer = embedder.and_then(|emb| SemanticScorer::new(emb).ok());
+    let semantic = embedder.zip(scorer.as_ref());
+
     let mut total_facts = 0;
     let mut total_files = 0;
 
@@ -482,65 +553,28 @@ pub fn cmd_import(
             continue;
         }
 
-        let (exchanges, thread_id) = match fmt {
+        let conversations = match fmt {
             ImportFormat::ClaudeAi => parse_claude_ai(&content)?,
             ImportFormat::ChatGpt => parse_chatgpt(&content)?,
-            ImportFormat::ClaudeCode => parse_claude_code(&content)?,
-            ImportFormat::Slack => parse_slack(&content)?,
-            ImportFormat::Text => parse_text(&content, file)?,
+            ImportFormat::ClaudeCode => vec![parse_claude_code(&content)?],
+            ImportFormat::Slack => vec![parse_slack(&content)?],
+            ImportFormat::Text => vec![parse_text(&content, file)?],
         };
 
-        if exchanges.is_empty() {
-            continue;
+        // One export file can hold every conversation of an account. Extract
+        // from each on its own, so `max_facts`, the source and the excerpt
+        // belong to that conversation, as when each has its own file.
+        let mut fact_count = 0;
+        for (exchanges, thread_id) in &conversations {
+            fact_count +=
+                import_conversation(store, exchanges, thread_id, &project, dry_run, semantic)?;
         }
 
-        let text = exchanges_to_text(&exchanges);
-        let facts = extract::extract_and_classify_with_embedder(&text, &project, embedder);
-
-        if facts.is_empty() {
+        if fact_count == 0 {
             continue;
         }
 
         let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        let fact_count = facts.len();
-
-        for (topic, content, importance, extra_kw) in facts {
-            if dry_run {
-                let kind_tags: Vec<&str> = extra_kw
-                    .iter()
-                    .filter(|k: &&String| k.starts_with("kind:"))
-                    .map(|s: &String| s.as_str())
-                    .collect();
-                let entity_tags: Vec<&str> = extra_kw
-                    .iter()
-                    .filter(|k: &&String| k.starts_with("entity:"))
-                    .map(|s: &String| s.as_str())
-                    .collect();
-                println!(
-                    "  [{importance}] ({topic}) {content}{}{}",
-                    if kind_tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {}", kind_tags.join(" "))
-                    },
-                    if entity_tags.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", entity_tags.join(", "))
-                    },
-                );
-            } else {
-                let mut mem = Memory::new(topic, content, importance);
-                mem.source = MemorySource::Conversation {
-                    thread_id: thread_id.clone(),
-                };
-                mem.keywords = extra_kw;
-                let raw = crate::truncate_at_char_boundary(&text, 500);
-                mem.raw_excerpt = Some(raw.to_string());
-                store.store(mem)?;
-            }
-        }
-
         total_facts += fact_count;
         total_files += 1;
 
@@ -588,7 +622,9 @@ mod tests {
             {"sender":"human","text":"Hello, how are you?"},
             {"sender":"assistant","text":"I am doing well, thank you!"}
         ]}"#;
-        let (exchanges, thread_id) = parse_claude_ai(sample).unwrap();
+        let conversations = parse_claude_ai(sample).unwrap();
+        assert_eq!(conversations.len(), 1);
+        let (exchanges, thread_id) = &conversations[0];
         assert_eq!(exchanges.len(), 2);
         assert_eq!(thread_id, "abc-123");
         assert_eq!(exchanges[0].role, Role::User);
@@ -605,7 +641,9 @@ mod tests {
                 "n2": {"message": {"author": {"role": "assistant"}, "content": {"parts": ["Good choice!"]}, "create_time": 2.0}}
             }
         }"#;
-        let (exchanges, thread_id) = parse_chatgpt(sample).unwrap();
+        let conversations = parse_chatgpt(sample).unwrap();
+        assert_eq!(conversations.len(), 1);
+        let (exchanges, thread_id) = &conversations[0];
         assert_eq!(exchanges.len(), 2);
         assert_eq!(thread_id, "conv-456");
         assert_eq!(exchanges[0].role, Role::User);
@@ -760,6 +798,141 @@ mod tests {
         // Recall
         let results = store.search_fts("SQLite decision", 5).unwrap();
         assert!(!results.is_empty(), "should recall imported facts");
+    }
+
+    const FACTS_PER_CHAT: usize = 20;
+
+    /// A user message of `FACTS_PER_CHAT` facts, none similar to another.
+    fn decisions(chat: &str) -> String {
+        (10..10 + FACTS_PER_CHAT)
+            .map(|i| format!("We decided {chat} service{i} listens on port 40{i}."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Import `path` and return `(source, excerpt, summary)` of every memory.
+    fn imported(path: PathBuf, format: ImportFormat) -> Vec<(String, String, String)> {
+        let store = Store::in_memory().unwrap();
+        cmd_import(&store, path, Some(format), "test".into(), false, None).unwrap();
+        let mut rows: Vec<_> = store
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .map(|m| {
+                let MemorySource::Conversation { thread_id } = m.source else {
+                    panic!("imported memory without a conversation source");
+                };
+                (thread_id, m.raw_excerpt.unwrap_or_default(), m.summary)
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// An account export is one array holding every conversation. It must give
+    /// the same memories as the same conversations saved one per file.
+    fn assert_export_matches_separate_files(format: ImportFormat, chats: &[serde_json::Value]) {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("conversations.json");
+        std::fs::write(&export, serde_json::to_string(chats).unwrap()).unwrap();
+        let one_per_file = dir.path().join("chats");
+        std::fs::create_dir(&one_per_file).unwrap();
+        for (i, chat) in chats.iter().enumerate() {
+            std::fs::write(one_per_file.join(format!("{i}.json")), chat.to_string()).unwrap();
+        }
+
+        let rows = imported(export, format);
+        assert_eq!(rows, imported(one_per_file, format));
+        // Together the two chats hold more facts than the default cap of 30.
+        for chat in ["alpha", "beta"] {
+            let of_chat: Vec<_> = rows.iter().filter(|r| r.2.contains(chat)).collect();
+            assert_eq!(of_chat.len(), FACTS_PER_CHAT, "facts kept from {chat}");
+            for (thread_id, excerpt, _) in of_chat {
+                assert_eq!(thread_id, chat);
+                assert!(excerpt.contains(chat), "excerpt of another chat: {excerpt}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_ai_export_is_imported_per_conversation() {
+        let chat = |id: &str| {
+            serde_json::json!({
+                "uuid": id,
+                "name": "Service ports",
+                "chat_messages": [
+                    {"sender": "human", "text": decisions(id)},
+                    {"sender": "assistant", "text": "Noted."},
+                ],
+            })
+        };
+        assert_export_matches_separate_files(
+            ImportFormat::ClaudeAi,
+            &[chat("alpha"), chat("beta")],
+        );
+    }
+
+    #[test]
+    fn chatgpt_export_is_imported_per_conversation() {
+        let chat = |id: &str| {
+            serde_json::json!({
+                "title": "Service ports",
+                "mapping": {
+                    "root": {"id": "root", "message": null, "parent": null, "children": ["q"]},
+                    "q": {"id": "q", "parent": "root", "children": ["a"], "message": {
+                        "author": {"role": "user"}, "create_time": 1.0,
+                        "content": {"content_type": "text", "parts": [decisions(id)]}}},
+                    "a": {"id": "a", "parent": "q", "children": [], "message": {
+                        "author": {"role": "assistant"}, "create_time": 2.0,
+                        "content": {"content_type": "text", "parts": ["Noted."]}}},
+                },
+                "current_node": "a",
+                "conversation_id": id,
+            })
+        };
+        assert_export_matches_separate_files(ImportFormat::ChatGpt, &[chat("alpha"), chat("beta")]);
+    }
+
+    /// Building the semantic scorer embeds every anchor, so an export of a
+    /// thousand conversations must not build it a thousand times.
+    #[test]
+    fn import_builds_the_semantic_scorer_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct CountingEmbedder(AtomicUsize);
+        impl icm_core::Embedder for CountingEmbedder {
+            fn embed(&self, _text: &str) -> icm_core::IcmResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn embed_batch(&self, texts: &[&str]) -> icm_core::IcmResult<Vec<Vec<f32>>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                texts.iter().map(|t| self.embed(t)).collect()
+            }
+            fn dimensions(&self) -> usize {
+                2
+            }
+        }
+
+        let chats: Vec<_> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "uuid": id,
+                    "chat_messages": [{"sender": "human", "text": decisions(id)}],
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        std::fs::write(&path, serde_json::to_string(&chats).unwrap()).unwrap();
+
+        let embedder = CountingEmbedder::default();
+        let store = Store::in_memory().unwrap();
+        cmd_import(&store, path, None, "test".into(), false, Some(&embedder)).unwrap();
+
+        // Two batches of anchors (positive, negative), then one per chat.
+        assert_eq!(embedder.0.load(Ordering::Relaxed), 2 + chats.len());
     }
 
     /// Audit regression: `collect_recursive` followed symlinks with no

@@ -1790,9 +1790,11 @@ pub fn detect_entities(content: &str) -> Vec<String> {
 }
 
 /// Extract facts with classification and entity detection, using the
-/// semantic multilingual scorer when `embedder` is available (falls back
-/// to the English-only keyword scorer otherwise, or if the embedder
-/// fails).
+/// semantic multilingual scorer when `semantic` is given (falls back to the
+/// English-only keyword scorer otherwise, or if the embedder fails).
+///
+/// The caller builds the scorer: building one embeds every anchor, and
+/// `import` calls this once per conversation.
 ///
 /// Manual-testing finding (2026-07-27): `icm import` always called the
 /// keyword-only path (`extract_and_classify`), even though this file's
@@ -1803,14 +1805,11 @@ pub fn detect_entities(content: &str) -> Vec<String> {
 pub fn extract_and_classify_with_embedder(
     text: &str,
     project: &str,
-    embedder: Option<&dyn Embedder>,
+    semantic: Option<(&dyn Embedder, &SemanticScorer)>,
 ) -> Vec<(String, String, Importance, Vec<String>)> {
-    let facts: Vec<ScoredFact> = match embedder {
-        Some(emb) => match SemanticScorer::new(emb) {
-            Ok(scorer) => extract_facts_semantic(text, project, emb, &scorer)
-                .unwrap_or_else(|_| extract_facts_with_kind(text, project)),
-            Err(_) => extract_facts_with_kind(text, project),
-        },
+    let facts: Vec<ScoredFact> = match semantic {
+        Some((emb, scorer)) => extract_facts_semantic(text, project, emb, scorer)
+            .unwrap_or_else(|_| extract_facts_with_kind(text, project)),
         None => extract_facts_with_kind(text, project),
     };
     let global_entities = detect_entities(text);
@@ -2658,7 +2657,8 @@ mod tests {
         );
 
         let embedder = FrenchDecisionStubEmbedder;
-        let semantic = extract_and_classify_with_embedder(text, "test", Some(&embedder));
+        let scorer = SemanticScorer::new(&embedder).unwrap();
+        let semantic = extract_and_classify_with_embedder(text, "test", Some((&embedder, &scorer)));
         assert!(
             !semantic.is_empty(),
             "the semantic path must extract the French decision sentence"

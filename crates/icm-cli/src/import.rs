@@ -9,6 +9,7 @@
 //!
 //! Zero dependencies beyond serde_json (already in icm-cli).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -109,8 +110,10 @@ pub fn parse_claude_ai(content: &str) -> Result<(Vec<Exchange>, String)> {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        let messages =
+            claude_ai_current_branch(convo, &messages).unwrap_or_else(|| messages.iter().collect());
 
-        for msg in &messages {
+        for msg in messages {
             let sender = msg.get("sender").and_then(|v| v.as_str()).unwrap_or("");
             let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if text.is_empty() {
@@ -157,22 +160,10 @@ pub fn parse_chatgpt(content: &str) -> Result<(Vec<Exchange>, String)> {
             None => continue,
         };
 
-        // Collect nodes with create_time for sorting
-        let mut nodes: Vec<(f64, &serde_json::Value)> = mapping
-            .values()
-            .filter_map(|node| {
-                let msg = node.get("message")?;
-                let ct = msg
-                    .get("create_time")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                Some((ct, msg))
-            })
-            .collect();
-        // Guard against NaN create_time (would otherwise panic the import).
-        nodes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let messages = chatgpt_current_branch(convo, mapping)
+            .unwrap_or_else(|| chatgpt_messages_by_time(mapping));
 
-        for (_, msg) in &nodes {
+        for msg in messages {
             let role_str = msg
                 .pointer("/author/role")
                 .and_then(|v| v.as_str())
@@ -204,6 +195,104 @@ pub fn parse_chatgpt(content: &str) -> Result<(Vec<Exchange>, String)> {
     }
 
     Ok((exchanges, thread_id))
+}
+
+/// Ids from the root down to `leaf`, walking up the parents in `parent_of`
+/// (`None` for a root). `None` if that path is broken: an id that isn't in
+/// the export, or a loop.
+fn path_to<'a>(
+    leaf: &'a str,
+    parent_of: &HashMap<&'a str, Option<&'a str>>,
+) -> Option<Vec<&'a str>> {
+    let mut path = Vec::new();
+    let mut next = Some(leaf);
+    while let Some(id) = next {
+        if path.len() == parent_of.len() {
+            return None;
+        }
+        next = *parent_of.get(id)?;
+        path.push(id);
+    }
+    path.reverse();
+    Some(path)
+}
+
+/// Messages of the branch the user kept in a Claude.ai conversation, oldest
+/// first. Exports list every version of an edited prompt or retried reply,
+/// linked by `parent_message_uuid`. Without a `current_leaf_message_uuid`, the
+/// newest message ends the branch. `None` for older exports, without links.
+fn claude_ai_current_branch<'a>(
+    convo: &'a serde_json::Value,
+    messages: &'a [serde_json::Value],
+) -> Option<Vec<&'a serde_json::Value>> {
+    let str_of = |msg: &'a serde_json::Value, key: &str| msg.get(key).and_then(|v| v.as_str());
+    let parent = |msg| str_of(msg, "parent_message_uuid");
+    let (first, rest) = messages.split_first()?;
+    if !rest.iter().all(|msg| parent(msg).is_some()) {
+        return None;
+    }
+
+    // First messages name a placeholder parent, the same for each version.
+    let root = parent(first);
+    let by_uuid: HashMap<&str, &serde_json::Value> = messages
+        .iter()
+        .filter_map(|msg| Some((str_of(msg, "uuid")?, msg)))
+        .collect();
+    let parent_of = by_uuid
+        .iter()
+        .map(|(uuid, msg)| (*uuid, parent(msg).filter(|id| Some(*id) != root)))
+        .collect();
+    let newest = || messages.iter().max_by_key(|msg| str_of(msg, "created_at"));
+    let leaf = str_of(convo, "current_leaf_message_uuid")
+        .filter(|uuid| by_uuid.contains_key(uuid))
+        .or_else(|| str_of(newest()?, "uuid"))?;
+
+    let path = path_to(leaf, &parent_of)?;
+    Some(
+        path.iter()
+            .filter_map(|uuid| by_uuid.get(uuid).copied())
+            .collect(),
+    )
+}
+
+/// Messages of the branch the user kept in a ChatGPT conversation, oldest
+/// first. Editing a prompt or regenerating a reply leaves the old one in
+/// `mapping` as a sibling; `current_node` ends the branch shown on screen.
+fn chatgpt_current_branch<'a>(
+    convo: &'a serde_json::Value,
+    mapping: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<&'a serde_json::Value>> {
+    let leaf = convo.get("current_node")?.as_str()?;
+    let parent_of = mapping
+        .iter()
+        .map(|(id, node)| (id.as_str(), node.get("parent").and_then(|v| v.as_str())))
+        .collect();
+    let path = path_to(leaf, &parent_of)?;
+    Some(
+        path.iter()
+            .filter_map(|id| mapping.get(*id)?.get("message"))
+            .collect(),
+    )
+}
+
+/// Every message in creation order, for exports without a usable `current_node`.
+fn chatgpt_messages_by_time(
+    mapping: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<&serde_json::Value> {
+    let mut nodes: Vec<(f64, &serde_json::Value)> = mapping
+        .values()
+        .filter_map(|node| {
+            let msg = node.get("message")?;
+            let ct = msg
+                .get("create_time")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            Some((ct, msg))
+        })
+        .collect();
+    // Guard against NaN create_time (would otherwise panic the import).
+    nodes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    nodes.into_iter().map(|(_, msg)| msg).collect()
 }
 
 /// Parse Claude Code JSONL session.
@@ -610,6 +699,128 @@ mod tests {
         assert_eq!(thread_id, "conv-456");
         assert_eq!(exchanges[0].role, Role::User);
         assert!(exchanges[0].content.contains("Rust"));
+    }
+
+    /// The user edited the first prompt, then regenerated the reply to the
+    /// new one. The export keeps all of it; the conversation on screen is the
+    /// path from the root to `current_node`. `reply_2`, the reply that was
+    /// kept, has the oldest `create_time` of all: the order comes from the
+    /// tree, not from the clock.
+    const EDITED_CHATGPT_CHAT: &str = r#"{
+        "title": "Orders database",
+        "mapping": {
+            "root": {"id": "root", "message": null, "parent": null,
+                "children": ["prompt_1", "prompt_2"]},
+            "prompt_1": {"id": "prompt_1", "parent": "root", "children": ["reply_0"], "message": {
+                "author": {"role": "user"}, "create_time": 10.0,
+                "content": {"content_type": "text", "parts": ["We decided to use MongoDB for orders on port 27017."]}}},
+            "reply_0": {"id": "reply_0", "parent": "prompt_1", "children": [], "message": {
+                "author": {"role": "assistant"}, "create_time": 11.0,
+                "content": {"content_type": "text", "parts": ["MongoDB it is."]}}},
+            "prompt_2": {"id": "prompt_2", "parent": "root", "children": ["reply_1", "reply_2"], "message": {
+                "author": {"role": "user"}, "create_time": 20.0,
+                "content": {"content_type": "text", "parts": ["We decided to use PostgreSQL for orders on port 5432."]}}},
+            "reply_1": {"id": "reply_1", "parent": "prompt_2", "children": [], "message": {
+                "author": {"role": "assistant"}, "create_time": 21.0,
+                "content": {"content_type": "text", "parts": ["PostgreSQL, with a pool of 10."]}}},
+            "reply_2": {"id": "reply_2", "parent": "prompt_2", "children": [], "message": {
+                "author": {"role": "assistant"}, "create_time": 1.0,
+                "content": {"content_type": "text", "parts": ["PostgreSQL, with a pool of 20."]}}}
+        },
+        "current_node": "reply_2",
+        "conversation_id": "conv-789"
+    }"#;
+
+    /// The same chat as Claude.ai exports it: a flat list, linked by
+    /// `parent_message_uuid`. The kept reply is the newest message.
+    const EDITED_CLAUDE_CHAT: &str = r#"{
+        "uuid": "conv-790",
+        "name": "Orders database",
+        "chat_messages": [
+            {"uuid": "prompt_1", "sender": "human", "created_at": "2026-01-01T10:00:00Z",
+             "parent_message_uuid": "00000000-0000-4000-8000-000000000000",
+             "text": "We decided to use MongoDB for orders on port 27017."},
+            {"uuid": "reply_0", "sender": "assistant", "created_at": "2026-01-01T10:00:05Z",
+             "parent_message_uuid": "prompt_1", "text": "MongoDB it is."},
+            {"uuid": "prompt_2", "sender": "human", "created_at": "2026-01-01T10:01:00Z",
+             "parent_message_uuid": "00000000-0000-4000-8000-000000000000",
+             "text": "We decided to use PostgreSQL for orders on port 5432."},
+            {"uuid": "reply_1", "sender": "assistant", "created_at": "2026-01-01T10:01:05Z",
+             "parent_message_uuid": "prompt_2", "text": "PostgreSQL, with a pool of 10."},
+            {"uuid": "reply_2", "sender": "assistant", "created_at": "2026-01-01T10:02:00Z",
+             "parent_message_uuid": "prompt_2", "text": "PostgreSQL, with a pool of 20."}
+        ]
+    }"#;
+
+    const POOL_OF_20: &str = "[user]: We decided to use PostgreSQL for orders on port 5432.\n\
+                              [assistant]: PostgreSQL, with a pool of 20.\n";
+
+    /// Import one export and return the text its facts were extracted from.
+    fn imported_text(export: &str, format: ImportFormat) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.json");
+        std::fs::write(&path, export).unwrap();
+        let store = Store::in_memory().unwrap();
+        cmd_import(&store, path, Some(format), "test".into(), false, None).unwrap();
+        store.list_all().unwrap()[0].raw_excerpt.clone().unwrap()
+    }
+
+    #[test]
+    fn chatgpt_import_follows_the_branch_the_user_kept() {
+        let text = imported_text(EDITED_CHATGPT_CHAT, ImportFormat::ChatGpt);
+        assert_eq!(text, POOL_OF_20);
+    }
+
+    #[test]
+    fn claude_ai_import_follows_the_branch_the_user_kept() {
+        let text = imported_text(EDITED_CLAUDE_CHAT, ImportFormat::ClaudeAi);
+        assert_eq!(text, POOL_OF_20);
+
+        // The user went back to the first reply.
+        let export = EDITED_CLAUDE_CHAT.replace(
+            r#""name": "Orders database","#,
+            r#""current_leaf_message_uuid": "reply_1","#,
+        );
+        let text = imported_text(&export, ImportFormat::ClaudeAi);
+        assert_eq!(text, POOL_OF_20.replace("20", "10"));
+    }
+
+    /// Where the branch can't be followed, every message is still read:
+    /// better an abandoned draft than half a conversation.
+    #[test]
+    fn import_reads_every_message_when_the_branch_is_broken() {
+        for (from, to) in [
+            (r#""current_node": "reply_2","#, ""),
+            (r#""current_node": "reply_2""#, r#""current_node": "gone""#),
+            (
+                r#""parent": "root", "children": ["reply_1""#,
+                r#""parent": "gone", "children": ["reply_1""#,
+            ),
+            (r#""parent": null"#, r#""parent": "reply_2""#),
+        ] {
+            assert!(EDITED_CHATGPT_CHAT.contains(from), "{from}");
+            let export = EDITED_CHATGPT_CHAT.replace(from, to);
+            let text = imported_text(&export, ImportFormat::ChatGpt);
+            assert!(
+                text.contains("MongoDB") && text.contains("pool of 20"),
+                "{to}: {text}"
+            );
+        }
+        for (from, to) in [
+            ("parent_message_uuid", "unlinked"),
+            (
+                r#""parent_message_uuid": "prompt_2", "text": "PostgreSQL, with a pool of 20.""#,
+                r#""parent_message_uuid": "gone", "text": "PostgreSQL, with a pool of 20.""#,
+            ),
+        ] {
+            assert!(EDITED_CLAUDE_CHAT.contains(from), "{from}");
+            let export = EDITED_CLAUDE_CHAT.replace(from, to);
+            let text = imported_text(&export, ImportFormat::ClaudeAi);
+            assert!(
+                text.contains("MongoDB") && text.contains("pool of 20"),
+                "{to}: {text}"
+            );
+        }
     }
 
     #[test]
